@@ -1,0 +1,2 @@
+# WeGrow Voice AI - Python FastAPI Dependencies
+# Dependencies will be added and verified module-by-module starting from the AI Engine phase.
