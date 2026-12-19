@@ -1,13 +1,18 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
+  BookOpen,
+  Bot,
+  Contact,
   FileText,
   Home,
   LayoutDashboard,
   LogOut,
+  Megaphone,
   Menu,
   PhoneCall,
   ShieldCheck,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
@@ -21,10 +26,21 @@ export default function ModuleOneLayout() {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   const isAdmin = user?.role === 'admin';
+  const permissions = new Set(user?.permissions || []);
+  const canReadLeads = permissions.has('leads:read');
+  const canImportLeads = isAdmin && permissions.has('leads:import');
+  const canReadCampaigns = permissions.has('campaigns:read');
+  const canReadAgents = permissions.has('agents:read');
+  const canReadKnowledge = permissions.has('knowledge:read');
 
   const navItems = [
     { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: isAdmin },
     { to: '/home', label: 'Workspace', icon: Home, show: true },
+    { to: '/leads', label: 'Leads', icon: Contact, show: canReadLeads },
+    { to: '/leads/import', label: 'Import Leads', icon: Upload, show: canImportLeads },
+    { to: '/campaigns', label: 'Campaigns', icon: Megaphone, show: canReadCampaigns },
+    { to: '/agents', label: 'AI Agents', icon: Bot, show: canReadAgents },
+    { to: '/knowledge', label: 'Knowledge Base', icon: BookOpen, show: canReadKnowledge },
     { to: '/users', label: 'User Management', icon: Users, show: isAdmin },
     { to: '/audit-logs', label: 'Audit Logs', icon: FileText, show: isAdmin },
   ].filter((item) => item.show);

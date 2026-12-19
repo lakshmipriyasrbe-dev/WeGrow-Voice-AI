@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { FileText, KeyRound, ShieldCheck, Users } from 'lucide-react';
+import { BookOpen, Bot, Contact, FileText, KeyRound, Megaphone, ShieldCheck, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import StatusBadge from '../components/StatusBadge';
 import { formatDateTime, formatRoleLabel } from '../utils/formatters';
@@ -7,6 +7,11 @@ import { formatDateTime, formatRoleLabel } from '../utils/formatters';
 export default function WorkspaceHomePage() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
+  const permissions = new Set(user?.permissions || []);
+  const canReadLeads = permissions.has('leads:read');
+  const canReadCampaigns = permissions.has('campaigns:read');
+  const canReadAgents = permissions.has('agents:read');
+  const canReadKnowledge = permissions.has('knowledge:read');
 
   return (
     <div className="space-y-6">
@@ -115,9 +120,93 @@ export default function WorkspaceHomePage() {
           </Link>
         </section>
       ) : (
-        <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">
-          Your Staff account is active. Lead management, campaigns, and call workflows will appear here
-          as upcoming modules are enabled.
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {canReadLeads && (
+              <Link
+                to="/leads"
+                className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <Contact className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                      View Student Leads
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Review student enquiries and mark Do-Not-Call requests.
+                    </p>
+                  </div>
+                </div>
+              </Link>
+            )}
+            {canReadCampaigns && (
+              <Link
+                to="/campaigns"
+                className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <Megaphone className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                      Assigned Campaigns
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      View campaigns assigned to your Staff account and lead readiness.
+                    </p>
+                  </div>
+                </div>
+              </Link>
+            )}
+            {canReadAgents && (
+              <Link
+                to="/agents"
+                className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <Bot className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                      Active AI Agents
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Inspect synchronized active AI voice agents and supported languages.
+                    </p>
+                  </div>
+                </div>
+              </Link>
+            )}
+            {canReadKnowledge && (
+              <Link
+                to="/knowledge"
+                className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <BookOpen className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                      Approved Knowledge Base
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Browse approved courses, fees, FAQs, and admissions policies.
+                    </p>
+                  </div>
+                </div>
+              </Link>
+            )}
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">
+            Your Staff account is active. AI call execution and follow-up queues will appear here
+            once upcoming calling modules are enabled.
+          </div>
         </div>
       )}
     </div>

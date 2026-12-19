@@ -39,7 +39,11 @@ function errorHandler(err, _req, res, _next) {
     console.error(err);
   }
 
-  return res.status(statusCode).json({ message });
+  return res.status(statusCode).json({
+    message,
+    ...(err && err.code && typeof err.code === 'string' ? { code: err.code } : {}),
+    ...(err && err.extra && typeof err.extra === 'object' ? err.extra : {}),
+  });
 }
 
 module.exports = {

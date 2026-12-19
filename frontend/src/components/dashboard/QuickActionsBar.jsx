@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import StatusBadge from '../StatusBadge';
+import { useAuth } from '../../context/AuthContext';
 
 const UPCOMING_ACTIONS = [
   {
@@ -18,13 +19,15 @@ const UPCOMING_ACTIONS = [
     label: 'Import Leads',
     description: 'Upload Excel/CSV student enquiries',
     moduleName: 'Lead Management module',
+    to: '/leads/import',
     icon: Upload,
   },
   {
     key: 'create-campaign',
     label: 'Create Campaign',
-    description: 'Launch scheduled AI calling runs',
+    description: 'Organize target leads and schedules',
     moduleName: 'Campaign Management module',
+    to: '/campaigns?create=1',
     icon: Megaphone,
   },
   {
@@ -37,14 +40,22 @@ const UPCOMING_ACTIONS = [
   {
     key: 'manage-ai-agent',
     label: 'Manage AI Agent',
-    description: 'Configure Tamil/English voice scripts',
+    description: 'Configure Tamil/English voice agents & knowledge',
     moduleName: 'AI Agent Management module',
+    to: '/agents',
     icon: Bot,
   },
 ];
 
 export default function QuickActionsBar({ moduleAvailability = {} }) {
   const [notice, setNotice] = useState('');
+  const { user } = useAuth();
+  const userPermissions = new Set(user?.permissions || []);
+  const canImportLeads = user?.role === 'admin' && userPermissions.has('leads:import');
+  const canCreateCampaign = user?.role === 'admin' && userPermissions.has('campaigns:create');
+  const canManageAgents =
+    user?.role === 'admin' &&
+    (userPermissions.has('agents:read') || userPermissions.has('agents:create'));
 
   return (
     <section aria-label="Quick Actions" className="space-y-3">
@@ -94,10 +105,33 @@ export default function QuickActionsBar({ moduleAvailability = {} }) {
         {UPCOMING_ACTIONS.map((action) => {
           const Icon = action.icon;
           const isReady =
-            (action.key === 'import-leads' && moduleAvailability.leads) ||
-            (action.key === 'create-campaign' && moduleAvailability.campaigns) ||
+            (action.key === 'import-leads' && moduleAvailability.leads && canImportLeads) ||
+            (action.key === 'create-campaign' &&
+              moduleAvailability.campaigns &&
+              canCreateCampaign) ||
             (action.key === 'view-call-logs' && moduleAvailability.calls) ||
-            (action.key === 'manage-ai-agent' && moduleAvailability.aiAgents);
+            (action.key === 'manage-ai-agent' && moduleAvailability.aiAgents && canManageAgents);
+
+          if (isReady && action.to) {
+            return (
+              <Link
+                key={action.key}
+                to={action.to}
+                className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 text-left shadow-xs transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <Icon className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-slate-900">{action.label}</p>
+                    <p className="mt-0.5 text-xs text-slate-500">{action.description}</p>
+                  </div>
+                </div>
+                <StatusBadge variant="success">Active</StatusBadge>
+              </Link>
+            );
+          }
 
           return (
             <button

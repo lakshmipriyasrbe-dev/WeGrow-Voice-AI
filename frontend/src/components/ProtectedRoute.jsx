@@ -1,7 +1,7 @@
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
-export default function ProtectedRoute({ allowedRoles }) {
+export default function ProtectedRoute({ allowedRoles, requiredPermissions }) {
   const { user, isAuthenticated, isLoading } = useAuth();
   const location = useLocation();
 
@@ -22,6 +22,14 @@ export default function ProtectedRoute({ allowedRoles }) {
 
   if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(user.role)) {
     return <Navigate to="/unauthorized" replace />;
+  }
+
+  if (Array.isArray(requiredPermissions) && requiredPermissions.length > 0) {
+    const userPermissions = new Set(user.permissions || []);
+    const hasAll = requiredPermissions.every((perm) => userPermissions.has(perm));
+    if (!hasAll) {
+      return <Navigate to="/unauthorized" replace />;
+    }
   }
 
   return <Outlet />;

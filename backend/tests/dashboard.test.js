@@ -20,6 +20,8 @@ const { getDefaultPermissionsForRole, ROLES, PERMISSIONS } = require('../src/con
 const User = require('../src/models/User');
 const RevokedToken = require('../src/models/RevokedToken');
 const AuditLog = require('../src/models/AuditLog');
+const Campaign = require('../src/models/Campaign');
+const CampaignLead = require('../src/models/CampaignLead');
 
 const LOCK_FILE = path.join(os.tmpdir(), 'wegrow_voice_ai_test_db.lock');
 
@@ -59,6 +61,8 @@ async function clearTestCollections() {
     User.deleteMany({}),
     RevokedToken.deleteMany({}),
     AuditLog.deleteMany({}),
+    Campaign.deleteMany({}),
+    CampaignLead.deleteMany({}),
   ]);
 }
 
@@ -262,45 +266,56 @@ test('Module 2 Dashboard Backend API Suite (wegrow_voice_ai_test)', async (t) =>
       assert.equal(event.actorId, undefined);
     }
 
-    // 9. Unimplemented modules return available: false and value: null
+    // 9. Active modules (auth, leads, campaigns, aiAgents) vs unimplemented modules (calls)
     assert.deepEqual(body.moduleAvailability, {
       auth: true,
-      leads: false,
-      campaigns: false,
-      aiAgents: false,
+      leads: true,
+      campaigns: true,
+      aiAgents: true,
       calls: false,
     });
 
+    assert.equal(body.kpis.totalLeads.available, true);
+    assert.equal(typeof body.kpis.totalLeads.value, 'number');
+    assert.equal(body.kpis.convertedAdmissions.available, true);
+    assert.equal(typeof body.kpis.convertedAdmissions.value, 'number');
+
     for (const kpiKey of [
-      'totalLeads',
       'totalCalls',
       'connectedCalls',
       'interestedStudents',
-      'convertedAdmissions',
       'pendingFollowUps',
     ]) {
       assert.equal(body.kpis[kpiKey].available, false);
       assert.equal(body.kpis[kpiKey].value, null);
     }
 
-    // 10. No fake statistics or dummy records returned
+    // 10. No fake statistics or dummy records returned for unimplemented modules
     assert.equal(body.callAnalytics.available, false);
     assert.deepEqual(body.callAnalytics.callsByDay, []);
     assert.equal(body.callAnalytics.connectionBreakdown, null);
     assert.deepEqual(body.callAnalytics.outcomes, []);
     assert.equal(body.callAnalytics.avgDurationSec, null);
 
-    assert.equal(body.leadAnalytics.available, false);
-    assert.deepEqual(body.leadAnalytics.byStatus, []);
-    assert.deepEqual(body.leadAnalytics.bySource, []);
-    assert.deepEqual(body.leadAnalytics.byCourse, []);
-    assert.equal(body.leadAnalytics.conversionSummary, null);
+    assert.equal(body.leadAnalytics.available, true);
+    assert.ok(Array.isArray(body.leadAnalytics.byStatus));
+    assert.ok(Array.isArray(body.leadAnalytics.bySource));
+    assert.ok(Array.isArray(body.leadAnalytics.byCourse));
+    assert.ok(body.leadAnalytics.conversionSummary);
 
-    assert.equal(body.campaignOverview.available, false);
+    assert.equal(body.campaignOverview.available, true);
+    assert.deepEqual(body.campaignOverview.summary, {
+      totalCampaigns: 0,
+      draft: 0,
+      active: 0,
+      paused: 0,
+      completed: 0,
+      cancelled: 0,
+    });
     assert.deepEqual(body.campaignOverview.items, []);
 
     assert.deepEqual(body.recentActivities.calls, []);
-    assert.deepEqual(body.recentActivities.leads, []);
+    assert.ok(Array.isArray(body.recentActivities.leads));
     assert.deepEqual(body.recentActivities.campaigns, []);
   });
 

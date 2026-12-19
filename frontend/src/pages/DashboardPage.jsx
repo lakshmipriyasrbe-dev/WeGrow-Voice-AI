@@ -16,6 +16,7 @@ import KpiCard from '../components/dashboard/KpiCard';
 import CallAnalyticsPanel from '../components/dashboard/CallAnalyticsPanel';
 import LeadAnalyticsPanel from '../components/dashboard/LeadAnalyticsPanel';
 import CampaignOverviewTable from '../components/dashboard/CampaignOverviewTable';
+import AiAgentOverviewPanel from '../components/dashboard/AiAgentOverviewPanel';
 import RecentActivitiesFeed from '../components/dashboard/RecentActivitiesFeed';
 import TeamAndSecuritySummary from '../components/dashboard/TeamAndSecuritySummary';
 
@@ -178,9 +179,16 @@ export default function DashboardPage() {
         />
         <RecentActivitiesFeed
           recentActivities={overview?.recentActivities}
+          moduleAvailability={overview?.moduleAvailability}
           isLoading={isLoading && !overview}
         />
       </div>
+
+      {/* Live AI Agents & Knowledge Base Overview */}
+      <AiAgentOverviewPanel
+        aiAgentOverview={overview?.aiAgentOverview}
+        isLoading={isLoading && !overview}
+      />
     </div>
   );
 }

@@ -50,13 +50,24 @@ export async function fetchCsrfToken() {
 
 api.interceptors.request.use(async (config) => {
   const method = (config.method || 'get').toLowerCase();
+  config.headers = config.headers || {};
+
+  // Allow the browser to set the multipart boundary for FormData uploads
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+    if (typeof config.headers.delete === 'function') {
+      config.headers.delete('Content-Type');
+    } else {
+      delete config.headers['Content-Type'];
+      delete config.headers['content-type'];
+    }
+  }
+
   if (MUTATING_METHODS.has(method)) {
     let token = inMemoryCsrfToken;
     if (!token) {
       token = await fetchCsrfToken();
     }
     if (token) {
-      config.headers = config.headers || {};
       config.headers['X-CSRF-Token'] = token;
     }
   }

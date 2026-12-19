@@ -1,6 +1,6 @@
 # WeGrow Voice AI — API Documentation
 
-> **Status:** Module 1 Backend Implemented & Verified. Future modules remain planned.
+> **Status:** Modules 1–4 & Module 5 Step 3 (Knowledge Management, AI Agent Management, Canonical Audit Authority & Dashboard Integration) Implemented & Verified. Future Calling/Telephony/LLM runtime modules remain planned.
 
 ## 1. Service Boundaries & Security
 
@@ -14,8 +14,10 @@
 
 ## 2. Module 1 – Authentication, Users & Audit Logs (Implemented)
 
-### Health
-- `GET /api/health` – Service health check (`200 OK`)
+### Health & Readiness
+- `GET /api/health` – Service health and readiness check (`200 OK` when connected, or `503 Service Unavailable` when disconnected or when `?scope=step5c` is requested against a non-transactional standalone MongoDB deployment). Returns sanitized capability metadata without exposing database URIs or credentials:
+  - `capabilities.databaseConnected`, `capabilities.transactionsSupported`, `capabilities.step5cProtectedProcessingReady`, `capabilities.mongodbTopology` (`replica_set` \| `sharded` \| `standalone` \| `replica_set_non_primary` \| `disconnected`)
+  - `readiness.overall`, `readiness.step5cProtectedProcessing` (`ready` \| `unavailable`), and `readiness.step5cReasonCode: "TRANSACTIONS_UNSUPPORTED"` when unavailable.
 
 ### Authentication (`/api/auth`)
 - `GET /api/auth/csrf-token` – Issues/reuses `HttpOnly` CSRF session binding cookie (`wg_csrf_sid`) and returns a signed `csrfToken`
@@ -29,14 +31,104 @@
 - `PATCH /api/users/:id` – Update name, role, permissions, active status, or password (`users:update`). Protects the last active Admin and increments `tokenVersion` on security-sensitive changes to invalidate prior tokens
 
 ### Audit Logs (`/api/audit-logs` — Admin Role + `audit_logs:read` Required)
-- `GET /api/audit-logs` – Paginated security & admin audit trail with `action`, `status`, and `actorEmail` filters
+- `GET /api/audit-logs` – Paginated security & admin audit trail with `action`, `status`, `actorEmail`, `resourceType`, and optional `includeNonAuthoritative=true` filters. Resolves Module 5 fenced audit authority against canonical owners and durable `OperationCommitLedger` while preserving legacy Module 1–4 logs (`effectiveAuthority: 'legacy'`)
 
 ### Module 2 – Admin Dashboard (`/api/dashboard` — Admin Role + `dashboard:read` Required)
-- `GET /api/dashboard/overview?range=today|7d|30d|all` – Returns live `teamSummary`, `securitySummary`, and `recentActivities.securityEvents` from MongoDB, along with `moduleAvailability` and structured `available: false` contracts for unimplemented Lead, Campaign, AI Agent, and Calling modules
+- `GET /api/dashboard/overview?range=today|7d|30d|all` – Returns live `teamSummary`, `securitySummary`, sanitized `recentActivities.securityEvents`, live `Lead Management` metrics, live `Campaign Management` metrics, and live `AI Agent Management` metrics (`aiAgentOverview.summary`, `aiAgentOverview.knowledgeSummary`, sanitized `recentActivities.aiAgents`), while unimplemented Calling/Telephony modules return `available: false` and call statistics remain `null`
 
-## 3. Future Modules (Planned)
-- **Leads & Excel/CSV Import:** `/api/leads/*`
-- **Campaigns:** `/api/campaigns/*`
-- **AI Agents & Knowledge Base:** `/api/agents/*`, `/api/knowledge/*`
+### Module 3 – Lead Management (`/api/leads`)
+- `GET /api/leads/template?format=xlsx|csv` (`leads:read`) – Download sample `.xlsx` or `.csv` lead import template (formula-injection protected)
+- `GET /api/leads/uploads` (`Admin` + `leads:import`) – Paginated history of uploaded import files
+- `POST /api/leads/import/preview` (`Admin` + `leads:import`) – `multipart/form-data` upload (`file` + optional `columnMapping`). Validates file content, normalizes mobile numbers, checks intra-file & DB duplicates, stages preview in TTL `import_previews`, and returns preview without modifying `leads`
+- `POST /api/leads/import/confirm` (`Admin` + `leads:import`) – Idempotent confirmation (`{ uploadFileId, duplicatePolicy: 'skip' | 'update', idempotencyKey? }`). Creates new leads (`consentStatus: 'unknown'`), applies duplicate policy, and never reactivates opted-out leads
+- `GET /api/leads` (`leads:read`) – Paginated lead list with `search`, `status`, `course`, `language`, `source`, `doNotCall`, `consentStatus` filters
+- `GET /api/leads/:id` (`leads:read`) – Get single lead record
+- `POST /api/leads` (`Admin` + `leads:create`) – Create single lead manually with mobile normalization & `409` duplicate check
+- `PATCH /api/leads/:id` (`Admin` + `leads:update`) – Update lead details (protects opted-out leads from silent reactivation)
+- `POST /api/leads/:id/opt-out` (`leads:opt_out` — Admin & Staff) – Mark lead as Do-Not-Call (`doNotCall: true`, `status: 'opted_out'`, `consentStatus: 'opted_out'`)
+
+### Module 4 – Campaign Management (`/api/campaigns`)
+- **Permissions & Scoping:**
+  - `campaigns:read` – Admin views all campaigns; Staff views **only** campaigns where their user ID is in `assignedStaff` (`403` otherwise).
+  - `campaigns:read` + `leads:read` – Required to view campaign leads (`GET /api/campaigns/:id/leads`). Staff receive server-masked mobile numbers (`+91XXXXXX1234`), `consentStatus`, and only allowlisted fields (`rawMobile`, full `normalizedMobile`, `hasVerifiedCallingConsent`, `notes`, `consentSource`, `consentRecordedAt`, `consentEvidenceRef`, `optOutReason`, `uploadFileId`, and internal audit fields are stripped server-side for Staff; Admin retains `normalizedMobile` and `hasVerifiedCallingConsent`).
+  - `Admin` + `campaigns:create` / `campaigns:update` – Required for creating, editing, staff assignment (active Staff with `campaigns:read` only), lifecycle transitions, lead selection preview/commit, and membership removal.
+- **Endpoints:**
+  - `GET /api/campaigns/staff-options` (`Admin` + `campaigns:create` | `campaigns:update`) – Returns active assignable Staff options.
+  - `GET /api/campaigns` (`campaigns:read`) – Paginated campaign list (`search`, `status`, `language`) with live eligibility & consent analytics.
+  - `POST /api/campaigns` (`Admin` + `campaigns:create`) – Creates campaign in `status: 'draft'`, normalizing `startDateKey`/`endDateKey` in `callingWindow.timezone` (`Asia/Kolkata` default).
+  - `GET /api/campaigns/:id` (`campaigns:read`) – Campaign details, staff, eligibility/consent analytics, and placeholder `callMetrics` (`available: false`, `null` counts).
+  - `PATCH /api/campaigns/:id` (`Admin` + `campaigns:update`) – Updates metadata, schedule, calling window, or `assignedStaff[]` (blocked on `completed`/`cancelled` terminal campaigns and rejects direct `status` changes).
+  - `POST /api/campaigns/:id/activate` (`Admin` + `campaigns:update`) – Atomic `draft -> active` transition. Rejects pre-start (`BEFORE_START_DATE`) or post-end (`AFTER_END_DATE`) activation in `callingWindow.timezone`, calculates live eligible count server-side, and requires explicit `{ confirmEmpty: true }` if `eligibleLeads === 0`.
+  - `POST /api/campaigns/:id/pause` / `resume` / `complete` / `cancel` (`Admin` + `campaigns:update`) – Atomic conditional lifecycle transitions (`409` on concurrent/invalid state conflicts; `resume` enforces `today <= endDateKey`).
+  - `GET /api/campaigns/:id/leads` (`campaigns:read` + `leads:read`) – Paginated live-evaluated members (`eligibility=all|eligible|excluded`, `search`, `leadStatus`, `consentStatus`) with server-side Staff PII masking.
+  - `POST /api/campaigns/:id/leads/preview` (`Admin` + `campaigns:update`) – Dry-run selection (`mode: 'individual'` max `500` IDs; `mode: 'filter'` max `10,000` matched leads processed via `500`-row cursors). Never writes to `campaign_leads` or `leads`; separates structural eligibility from verified calling consent (`consentStatus: 'unknown'` never authorizes outbound calling).
+  - `POST /api/campaigns/:id/leads` (`Admin` + `campaigns:update`) – Bounded `500`-row batch cursor insertion preserving unique `(campaignId, leadId)` membership, skipping duplicates & opted-out/DNC/invalid/converted leads without modifying `leads`. If a later batch fails, preserves earlier completed batches, returns HTTP `500` with `partialFailure: true` + accurate `summary`, and supports safe idempotent retry without duplicates.
+  - `DELETE /api/campaigns/:id/leads/:leadId` (`Admin` + `campaigns:update`) – Removes `campaign_leads` membership only without deleting/modifying the `Lead`.
+
+### Module 5 – Knowledge & AI Agent Management (`/api/knowledge`, `/api/agents`)
+- **Permissions & RBAC:**
+  - `Admin` (`knowledge:read`, `knowledge:create`, `knowledge:update`, `agents:read`, `agents:create`, `agents:update`, `agents:test`) — Full management, drafting, revision, approval, archival, Agent lifecycle, recovery, version history, and deterministic Test Preview.
+  - `Staff` (`knowledge:read`, `agents:read` only) — Strictly read-only access to `approved` Knowledge versions and operational (`active`, `synced`, `isOperational: true`) AI Agents using server-side allowlist projection (`403` for drafts, archives, mutations, version history, recovery, or test preview).
+- **Knowledge Endpoints (`/api/knowledge`):**
+  - `GET /api/knowledge/series` – List & search Knowledge Series (`type`, `language`, `search`).
+  - `POST /api/knowledge/series` (`Admin`) – Idempotent creation of a Knowledge Series + v1 draft (`idempotencyKey` required).
+  - `GET /api/knowledge/series/:seriesId` – View series details and version history (Staff sees `approved` versions only).
+  - `POST /api/knowledge/series/:seriesId/revisions` (`Admin`) – Create a new draft revision (enforces one draft per series + global `OperationIdempotency`).
+  - `POST /api/knowledge/series/:seriesId/recover` (`Admin`) – Flush pending ledger outbox and recover interrupted series allocations without reusing version numbers.
+  - `GET /api/knowledge` – List/search Knowledge versions (`status`, `type`, `language`, `seriesId`, `search`).
+  - `GET /api/knowledge/:id` – Get single Knowledge version (`403` if non-approved for Staff).
+  - `PATCH /api/knowledge/:id` (`Admin`) – Edit a `draft` Knowledge version (`409 KNOWLEDGE_IMMUTABLE` for approved/archived).
+  - `POST /api/knowledge/:id/approve` (`Admin`) – Fenced atomic `draft -> approved` approval + `OperationCommitLedger` entry.
+  - `POST /api/knowledge/:id/archive` (`Admin`) – Fenced atomic `approved -> archived` archival (blocked while `activeAgentRefs` or `pendingReservations` exist).
+  - `POST /api/knowledge/:id/recover` (`Admin`) – Reconcile `pendingLedgerOutbox` on a Knowledge version.
+- **AI Agent Endpoints (`/api/agents`):**
+  - `GET /api/agents` – List & search AI Agents (`status`, `language`, `search`; Staff restricted to operational active synced Agents).
+  - `POST /api/agents` (`Admin`) – Create AI Agent in `draft` status with locked compliance guardrails + immutable `AiAgentVersion` v1 snapshot.
+  - `GET /api/agents/:id` – Get Agent details (Staff restricted to operational active Agents with strict field allowlist).
+  - `PATCH /api/agents/:id` (`Admin`) – Update Agent configuration & linked approved Knowledge versions, creating an immutable `AiAgentVersion` snapshot (active Agents atomically reserve & swap KB refs).
+  - `POST /api/agents/:id/activate` (`Admin`) – Atomic `draft|inactive -> active` transition requiring `>= 1` approved synced Knowledge version, deterministic KB reservation/promotion, and `OperationCommitLedger` commit.
+  - `POST /api/agents/:id/deactivate` / `archive` (`Admin`) – Atomic lifecycle transitions releasing `activeAgentRefs` and creating version snapshots.
+  - `GET /api/agents/:id/versions` (`Admin`) – Paginated committed `AiAgentVersion` history.
+  - `POST /api/agents/:id/recover` (`Admin`) – Flush `pendingLedgerOutbox`, recover expired fenced operations (or roll back safely if target KB archived), and reconcile secondary version refs.
+  - `POST /api/agents/:id/test-preview` (`Admin` + `agents:test`) – Deterministic rule-based text simulation ONLY (no OpenAI/LLM, STT/TTS, or telephony calls), applying locked compliance guardrails and approved linked Knowledge entries.
+
+## 3. Python FastAPI AI Engine (`ai-engine/` — Module 6 Step 3 Simulation Foundation)
+
+> **Security Boundary:** FastAPI never connects directly to MongoDB business collections, never validates lead consent independently, and never enables live telephony, OpenAI, Sarvam, STT/TTS, or call recording in Step 3.
+
+- **System Health & Readiness:**
+  - `GET /health` – Service liveness, active mode (`simulated`), and locked safety flags (`liveCallingEnabled: false`, `recordingEnabled: false`, `sttEnabled: false`, `ttsEnabled: false`, `llmEnabled: false`, `directDbAccessEnabled: false`).
+  - `GET /ready` – Readiness probe verifying configuration safety locks and `SimulatedTelephonyAdapter.check_health()`.
+- **Local Simulation-Only Endpoints (`/simulation/v1/*` — Local-Dev Loopback Only):**
+  > Fail-closed default (`SIMULATION_ENDPOINTS_ENABLED=false`, `APP_ENV=unconfigured`). Enforces `require_local_simulation_guard`: returns consistent HTTP `403 SIMULATION_ACCESS_FORBIDDEN` unless `APP_ENV` is explicitly a permitted local-development environment (`development` or `test`), `SIMULATION_ENDPOINTS_ENABLED=true`, `TELEPHONY_PROVIDER=simulated`, and the direct socket peer address is loopback (`127.0.0.1` or `::1`; untrusted `X-Forwarded-For` headers are ignored). Always blocked in `staging`, `production`, or invalid/missing configurations.
+  - `POST /simulation/v1/sessions` – Initializes an ephemeral simulated call session, validates language (`ta` | `en` | `ta-en`) and approved knowledge snapshot inputs, and drives `SimulatedTelephonyAdapter` transitions (`initiated -> ringing -> answered` or deterministic failure scenarios).
+  - `POST /simulation/v1/sessions/{call_session_id}/events` – Processes a deterministic placeholder conversation event (`isSimulated: true`, `placeholderConversation: true`, `llmUsed: false`).
+  - `POST /simulation/v1/sessions/{call_session_id}/terminate` – Terminates/completes or injects a simulated terminal failure on a simulated session.
+  - `GET /simulation/v1/sessions/{call_session_id}` – Returns simulated session lifecycle state, telephony events, and placeholder turns (with masked mobile numbers only).
+- **Step 4 Internal Bridge (`/internal/v1/*` — HMAC-SHA256 Authenticated):**
+  - **Canonical Signing Format (Identical in Node.js & Python):**
+    `<METHOD_UPPER>\n<REQUEST_PATH_WITH_OPTIONAL_QUERY>\n<EPOCH_SECONDS>\n<NONCE>\n<BODY_SHA256_LOWER_HEX>`
+  - **Required Headers:** `X-Internal-Timestamp`, `X-Internal-Nonce` (`16..128` chars), `X-Internal-Signature` (lowercase hex `HMAC-SHA256`), `X-Correlation-Id`.
+  - **Security Controls:** Constant-time verification (`hmac.compare_digest` / `crypto.timingSafeEqual`), configurable clock-skew window (`INTERNAL_AUTH_MAX_SKEW_SECONDS=60`), concurrency-safe bounded `ReplayNonceStore` (`INTERNAL_REPLAY_NONCE_MAX_ENTRIES=50000`), strict non-placeholder secret (`>= 32` chars; fails closed if missing/short/placeholder). Never relies on `X-Forwarded-For`.
+  - **Secret Generation, Local Setup & Rotation:** Generate high-entropy `>= 32`-byte secrets (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`), place identical `INTERNAL_SERVICE_SECRET` in `backend/.env` and `ai-engine/.env`. During zero-downtime secret rotation: set the new secret as `INTERNAL_SERVICE_SECRET` and old secret as `INTERNAL_SERVICE_PREVIOUS_SECRET` in `ai-engine/.env` first, deploy FastAPI, update `INTERNAL_SERVICE_SECRET` in `backend/.env` and restart Node.js, then clear `INTERNAL_SERVICE_PREVIOUS_SECRET`.
+  - **Implemented Endpoints:**
+    - `GET /internal/v1/health` – HMAC-authenticated liveness & safety-flag verification.
+    - `POST /internal/v1/calls/execute` – Validates pinned `agentConfig` / `approvedKnowledge` / `complianceMetadata` (no raw phone/PII), enforces `executionMode="simulated"`, enforces stable logical `idempotencyKey` (`exec:<callQueueId>:cycle:<n>`) + logical payload hash (`409 IDEMPOTENCY_CONFLICT` on mismatch; `idempotentReplay: true` on timeout/lost-response retry), and runs `SimulatedTelephonyAdapter`. **Single-instance limitation:** Step 4 Python idempotency & nonce stores are in-process memory and do not survive Python restarts; live/multi-worker stages will require shared persistent storage (e.g., Redis).
+    - `POST /internal/v1/calls/{call_session_id}/terminate` – HMAC-authenticated simulated session termination.
+    - `POST /internal/v1/calls/{call_session_id}/turns` – (Module 6 Step 5C) HMAC-authenticated single simulated turn execution via `KnowledgeGroundedConversationEngine` (runs `MockLLMProvider` while `LLM_ENABLED=false` and `OPENAI_ENABLED=false`; receives bounded history and pinned approved knowledge from Node.js without MongoDB access).
+
+### Module 6 – Step 5C Simulated Conversation Bridge Endpoints (`/api/calls`)
+- `POST /api/calls/:callSessionId/turns` (`Admin` + `calls:dispatch`) – Authenticates & validates `CallSession`, pinned active `AiAgent`/`AiAgentVersion`, approved `KnowledgeBase` versions, `Lead` DNC/consent state, and Zod turn payload (`turnId`, `studentMessage`, optional `language`). Enforces per-session turn serialization lease, idempotency (`409 TURN_IDEMPOTENCY_CONFLICT` on mismatched replay), bounded recent history forwarding (`<= 10` turns), signed HMAC call to Python `/internal/v1/calls/{call_session_id}/turns`, durable `ConversationTurn` persistence, automatic `Lead` Do-Not-Call & `CallQueue` cancellation on `optOutDetected: true`, handover flagging on `requiresHumanHandover: true`, and PII-free `AuditLog` recording.
+- `GET /api/calls/:callSessionId/turns` (`calls:read`; Staff restricted to assigned campaigns) – Returns sanitized `CallSession` summary and ordered simulated `ConversationTurn` records (`limit`, `afterSequence`).
+
+### Module 6 – Step 6C Offline Internal Speech Pipeline (Python Internal Only — No HTTP Route)
+- **Architecture Option A:** `SpeechConversationPipelineService` (`ai-engine/app/speech/pipeline.py`) is an internal Python service class exercised strictly via offline integration tests (`ai-engine/tests/speech/test_speech_pipeline_step6c.py`).
+- **Fail-Closed Validation & Deduplication:** Empty/whitespace transcripts (`EMPTY_STT_TRANSCRIPT`) and transcripts `> 2000` characters (`TRANSCRIPT_TOO_LONG`) raise `TranscriptValidationError` before Step 5; Step 5 hashes `StudentTurnInputContext` by `(callSessionId, turnId)` in process-local memory without caching audio bytes.
+
+### Module 6 – Step 6D Node.js ↔ Python Speech-Turn Integration (`/api/calls` & `/internal/v1/calls`)
+- `POST /api/calls/:callSessionId/speech-turns` (`Admin` + `calls:dispatch` + CSRF + JWT + `multer.memoryStorage()` `1 MiB` audio upload) – Validates inbound audio metadata & structural headers (`wav` PCM16 tag 1 16-bit / `pcm16` `<= 60s`, `ogg` `OggS` byte-cap structural check only), verifies MongoDB transactions, Lead consent/DNC, active session/Agent/KB snapshots, computes `inputAudioHash`, enforces Case A–F replay idempotency via `speech_turn_stagings`, signs & forwards Base64-in-JSON payload to Python `POST /internal/v1/calls/{call_session_id}/speech-turns` (`15s` full response-body timeout), validates Base64/checksum/structure of returned TTS audio, promotes verified `student` + `assistant` `ConversationTurn` records + `speechMetadata` atomically, applies fenced opt-out/handover/session updates, and discards transient audio buffers from memory (`outputAudioBase64: null` on idempotent replay).
+- `POST /internal/v1/calls/{call_session_id}/speech-turns` (HMAC-SHA256 authenticated internal FastAPI endpoint) – Enforces `executionMode="simulated"`, `<= 2 MiB` JSON body cap, `<= 1 MiB` decoded audio ceiling, `SPEECH_TURN_TIMEOUT_SECONDS=15.0`, offline `MockSTTProvider` → `1..2000`-char transcript gate → Step 5 `KnowledgeGroundedConversationEngine` → `MockTTSProvider` → independent output audio validation while keeping all 9 master safety flags `False`.
+
+## 4. Future Modules (Planned)
 - **Calls & Reports:** `/api/calls/*`, `/api/reports/*`
 - **PHP Website Integration (Optional future):** `POST /api/integrations/php-leads`

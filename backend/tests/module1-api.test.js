@@ -18,7 +18,7 @@ process.env.LOGIN_RATE_LIMIT_MAX = '3';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
 const { createApp } = require('../src/app');
-const { seedInitialAdmin } = require('../src/utils/seedAdmin');
+const { seedInitialAdmin, syncBootstrapAdminPermissions } = require('../src/utils/seedAdmin');
 const User = require('../src/models/User');
 const RevokedToken = require('../src/models/RevokedToken');
 const AuditLog = require('../src/models/AuditLog');
@@ -117,6 +117,35 @@ test('Module 1 Backend Integration Suite (wegrow_voice_ai_test)', async (t) => {
     const seedAudit = await AuditLog.findOne({ action: 'INITIAL_ADMIN_CREATED' });
     assert.ok(seedAudit);
     assert.equal(seedAudit.status, 'success');
+
+    // Legacy bootstrap Admin missing new module permissions gets synced without altering custom/staff accounts
+    await User.updateOne(
+      { email: ADMIN_EMAIL },
+      { $set: { permissions: [PERMISSIONS.USERS_READ, PERMISSIONS.DASHBOARD_READ] } }
+    );
+    await User.create({
+      name: 'Restricted Admin',
+      email: 'restricted.admin@wegrow.local',
+      passwordHash: adminInDb.passwordHash,
+      role: ROLES.ADMIN,
+      permissions: [PERMISSIONS.USERS_READ],
+      createdBy: adminInDb._id,
+      isActive: true,
+    });
+
+    const syncRes = await syncBootstrapAdminPermissions();
+    assert.equal(syncRes.updatedCount, 1);
+
+    const syncedBootstrap = await User.findOne({ email: ADMIN_EMAIL }).lean();
+    assert.ok(syncedBootstrap.permissions.includes(PERMISSIONS.LEADS_IMPORT));
+    assert.ok(syncedBootstrap.permissions.includes(PERMISSIONS.LEADS_CREATE));
+
+    const restrictedAdmin = await User.findOne({ email: 'restricted.admin@wegrow.local' }).lean();
+    assert.deepEqual(restrictedAdmin.permissions, [PERMISSIONS.USERS_READ]);
+
+    const syncAudit = await AuditLog.findOne({ action: 'ADMIN_PERMISSIONS_SYNCED' });
+    assert.ok(syncAudit);
+    await User.deleteOne({ email: 'restricted.admin@wegrow.local' });
   });
 
   await t.test('Origin validation and signed session-bound CSRF protect browser login and mutations', async () => {

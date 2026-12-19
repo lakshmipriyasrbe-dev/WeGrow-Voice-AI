@@ -1,0 +1,274 @@
+const Lead = require('../models/Lead');
+const { normalizeIndianMobile } = require('../utils/phone');
+const { recordAuditLog } = require('./auditService');
+
+function parseOptionalDateValue(rawDate) {
+  if (rawDate === undefined || rawDate === null || rawDate === '') return null;
+  const parsed = new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) {
+    const err = new Error('Invalid date format provided.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+async function listLeads({
+  page = 1,
+  limit = 20,
+  search,
+  status,
+  course,
+  language,
+  source,
+  doNotCall,
+  consentStatus,
+}) {
+  const filter = {};
+
+  if (status) filter.status = status;
+  if (language) filter.preferredLanguage = language;
+  if (source) filter.source = source;
+  if (consentStatus) filter.consentStatus = consentStatus;
+  if (doNotCall === 'true') filter.doNotCall = true;
+  if (doNotCall === 'false') filter.doNotCall = false;
+
+  if (course) {
+    const escapedCourse = String(course).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    filter.course = { $regex: escapedCourse, $options: 'i' };
+  }
+
+  if (search) {
+    const escapedSearch = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    filter.$or = [
+      { studentName: { $regex: escapedSearch, $options: 'i' } },
+      { normalizedMobile: { $regex: escapedSearch, $options: 'i' } },
+      { rawMobile: { $regex: escapedSearch, $options: 'i' } },
+      { course: { $regex: escapedSearch, $options: 'i' } },
+    ];
+  }
+
+  const [items, total] = await Promise.all([
+    Lead.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    Lead.countDocuments(filter),
+  ]);
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      total,
+      pages: Math.ceil(total / limit) || 1,
+    },
+  };
+}
+
+async function getLeadById(leadId) {
+  const lead = await Lead.findById(leadId).lean();
+  if (!lead) {
+    const err = new Error('Lead not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  return lead;
+}
+
+async function createLead({ data, actor, req }) {
+  const phoneResult = normalizeIndianMobile(data.mobileNumber);
+  if (!phoneResult.valid) {
+    const err = new Error(phoneResult.error);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const existing = await Lead.findOne({ normalizedMobile: phoneResult.normalized });
+  if (existing) {
+    const err = new Error('A lead with this mobile number already exists.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const enquiryDate = parseOptionalDateValue(data.enquiryDate);
+  const consentRecordedAt = parseOptionalDateValue(data.consentRecordedAt);
+  const requestedConsent = data.consentStatus || 'unknown';
+
+  if (
+    requestedConsent === 'granted' &&
+    (!String(data.consentSource || '').trim() || !String(data.consentEvidenceRef || '').trim())
+  ) {
+    const err = new Error(
+      'consentSource and consentEvidenceRef are required when setting consentStatus to "granted".'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const created = await Lead.create({
+    studentName: data.studentName,
+    rawMobile: phoneResult.raw,
+    normalizedMobile: phoneResult.normalized,
+    course: data.course || '',
+    qualification: data.qualification || '',
+    preferredLanguage: data.preferredLanguage || 'unknown',
+    enquiryDate,
+    source: 'manual',
+    status: requestedConsent === 'opted_out' ? 'opted_out' : 'new',
+    doNotCall: requestedConsent === 'opted_out',
+    consentStatus: requestedConsent,
+    consentSource: data.consentSource || '',
+    consentRecordedAt:
+      requestedConsent === 'granted' && !consentRecordedAt ? new Date() : consentRecordedAt,
+    consentEvidenceRef: data.consentEvidenceRef || '',
+    notes: data.notes || '',
+    createdBy: actor._id,
+    updatedBy: actor._id,
+  });
+
+  await recordAuditLog({
+    req,
+    actor,
+    action: 'LEAD_CREATED',
+    resourceType: 'lead',
+    resourceId: created._id,
+    status: 'success',
+    details: {
+      source: created.source,
+      consentStatus: created.consentStatus,
+    },
+  });
+
+  return created.toJSON();
+}
+
+async function updateLead({ leadId, data, actor, req }) {
+  const lead = await Lead.findById(leadId);
+  if (!lead) {
+    const err = new Error('Lead not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const isCurrentlyOptedOut =
+    lead.doNotCall || lead.status === 'opted_out' || lead.consentStatus === 'opted_out';
+  if (isCurrentlyOptedOut && (data.status && data.status !== 'opted_out')) {
+    const err = new Error('Opted-out leads are protected from reactivation.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (isCurrentlyOptedOut && data.consentStatus && data.consentStatus !== 'opted_out') {
+    const err = new Error('Opted-out leads cannot have consent changed back without formal opt-in.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (data.mobileNumber !== undefined) {
+    const phoneResult = normalizeIndianMobile(data.mobileNumber);
+    if (!phoneResult.valid) {
+      const err = new Error(phoneResult.error);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (phoneResult.normalized !== lead.normalizedMobile) {
+      const duplicate = await Lead.findOne({
+        _id: { $ne: lead._id },
+        normalizedMobile: phoneResult.normalized,
+      });
+      if (duplicate) {
+        const err = new Error('Another lead already uses this mobile number.');
+        err.statusCode = 409;
+        throw err;
+      }
+      lead.rawMobile = phoneResult.raw;
+      lead.normalizedMobile = phoneResult.normalized;
+    }
+  }
+
+  if (data.studentName !== undefined) lead.studentName = data.studentName;
+  if (data.course !== undefined) lead.course = data.course;
+  if (data.qualification !== undefined) lead.qualification = data.qualification;
+  if (data.preferredLanguage !== undefined) lead.preferredLanguage = data.preferredLanguage;
+  if (data.enquiryDate !== undefined) lead.enquiryDate = parseOptionalDateValue(data.enquiryDate);
+  if (data.status !== undefined) lead.status = data.status;
+  if (data.consentStatus !== undefined) lead.consentStatus = data.consentStatus;
+  if (data.consentSource !== undefined) lead.consentSource = data.consentSource;
+  if (data.consentRecordedAt !== undefined) {
+    lead.consentRecordedAt = parseOptionalDateValue(data.consentRecordedAt);
+  }
+  if (data.consentEvidenceRef !== undefined) lead.consentEvidenceRef = data.consentEvidenceRef;
+
+  if (
+    lead.consentStatus === 'granted' &&
+    (!String(lead.consentSource || '').trim() || !String(lead.consentEvidenceRef || '').trim())
+  ) {
+    const err = new Error(
+      'consentSource and consentEvidenceRef are required when setting consentStatus to "granted".'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  if (data.notes !== undefined) lead.notes = data.notes;
+  lead.updatedBy = actor._id;
+
+  await lead.save();
+
+  await recordAuditLog({
+    req,
+    actor,
+    action: 'LEAD_UPDATED',
+    resourceType: 'lead',
+    resourceId: lead._id,
+    status: 'success',
+    details: {
+      updatedFields: Object.keys(data),
+    },
+  });
+
+  return lead.toJSON();
+}
+
+async function markLeadOptOut({ leadId, reason = '', actor, req }) {
+  const lead = await Lead.findById(leadId);
+  if (!lead) {
+    const err = new Error('Lead not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  lead.doNotCall = true;
+  lead.status = 'opted_out';
+  lead.consentStatus = 'opted_out';
+  lead.optedOutAt = lead.optedOutAt || new Date();
+  if (reason) {
+    lead.optOutReason = reason;
+  }
+  lead.updatedBy = actor._id;
+
+  await lead.save();
+
+  await recordAuditLog({
+    req,
+    actor,
+    action: 'LEAD_OPT_OUT',
+    resourceType: 'lead',
+    resourceId: lead._id,
+    status: 'success',
+    details: {
+      reason: lead.optOutReason || 'marked_do_not_call',
+    },
+  });
+
+  return lead.toJSON();
+}
+
+module.exports = {
+  listLeads,
+  getLeadById,
+  createLead,
+  updateLead,
+  markLeadOptOut,
+};

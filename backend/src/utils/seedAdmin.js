@@ -1,9 +1,41 @@
 const { env } = require('../config/env');
 const { connectDB, disconnectDB } = require('../config/db');
-const { ROLES, getDefaultPermissionsForRole } = require('../config/permissions');
+const { ROLES, ALL_PERMISSIONS, getDefaultPermissionsForRole } = require('../config/permissions');
 const { hashPassword, validatePasswordStrength } = require('./password');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+
+/**
+ * Ensures primary bootstrap Admin accounts (role: 'admin', createdBy: null)
+ * receive newly added module permissions without weakening custom RBAC for other accounts.
+ */
+async function syncBootstrapAdminPermissions() {
+  const bootstrapAdmins = await User.find({ role: ROLES.ADMIN, createdBy: null });
+  let updatedCount = 0;
+
+  for (const admin of bootstrapAdmins) {
+    const currentSet = new Set(admin.permissions || []);
+    const missing = ALL_PERMISSIONS.filter((perm) => !currentSet.has(perm));
+    if (missing.length > 0) {
+      admin.permissions = [...new Set([...currentSet, ...ALL_PERMISSIONS])];
+      await admin.save();
+      updatedCount += 1;
+
+      await AuditLog.create({
+        actorId: admin._id,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'ADMIN_PERMISSIONS_SYNCED',
+        resourceType: 'user',
+        resourceId: String(admin._id),
+        status: 'success',
+        details: { addedPermissions: missing },
+      });
+    }
+  }
+
+  return { updatedCount };
+}
 
 async function seedInitialAdmin({
   name = env.INITIAL_ADMIN_NAME,
@@ -57,7 +89,10 @@ if (require.main === module) {
       if (result.created) {
         console.log(`Initial Admin created: ${result.email}`);
       } else {
-        console.log(`Skipped seed: Admin already exists (${result.email}).`);
+        const syncResult = await syncBootstrapAdminPermissions();
+        console.log(
+          `Skipped seed: Admin already exists (${result.email}). Synced permissions on ${syncResult.updatedCount} bootstrap Admin account(s).`
+        );
       }
       await disconnectDB();
       process.exit(0);
@@ -69,4 +104,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { seedInitialAdmin };
+module.exports = { seedInitialAdmin, syncBootstrapAdminPermissions };

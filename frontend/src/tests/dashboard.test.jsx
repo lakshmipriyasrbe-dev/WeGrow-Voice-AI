@@ -297,4 +297,234 @@ describe('Module 2 Admin Dashboard Frontend Suite', () => {
     expect(await screen.findByRole('heading', { name: /access restricted/i })).toBeInTheDocument();
     expect(getSpy).not.toHaveBeenCalledWith('/dashboard/overview', expect.anything());
   });
+
+  it('renders live Campaign Overview breakdown, Recent Campaign Activities, Create Campaign quick action, and keeps call stats unavailable', async () => {
+    const user = userEvent.setup();
+    const adminWithCampaignCreate = {
+      ...ADMIN_USER,
+      permissions: [...ADMIN_USER.permissions, 'campaigns:read', 'campaigns:create'],
+    };
+
+    const livePayload = buildOverviewPayload({
+      moduleAvailability: {
+        auth: true,
+        leads: true,
+        campaigns: true,
+        aiAgents: false,
+        calls: false,
+      },
+      campaignOverview: {
+        available: true,
+        requiredModule: 'Campaign Management',
+        summary: {
+          totalCampaigns: 9,
+          draft: 3,
+          active: 2,
+          paused: 1,
+          completed: 2,
+          cancelled: 1,
+        },
+        items: [
+          {
+            _id: 'camp-101',
+            name: 'January Tamil Bootcamp',
+            status: 'active',
+            language: 'ta',
+            totalLeads: 45,
+            eligibleLeads: 40,
+            excludedLeads: 5,
+            completedCalls: null,
+            remainingCalls: null,
+            callStatsAvailable: false,
+          },
+        ],
+      },
+      recentActivities: {
+        ...buildOverviewPayload().recentActivities,
+        campaigns: [
+          {
+            _id: 'camp-evt-1',
+            action: 'CAMPAIGN_ACTIVATED',
+            status: 'success',
+            actorEmail: 'admin@wegrow.local',
+            actorRole: 'admin',
+            resourceType: 'campaign',
+            createdAt: '2026-12-11T10:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/auth/me') return { data: { user: adminWithCampaignCreate } };
+      if (url === '/auth/csrf-token') return { data: { csrfToken: 'admin-csrf' } };
+      if (url === '/dashboard/overview') return { data: livePayload };
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    renderAt('/dashboard');
+
+    await screen.findByText('9 Campaign(s)');
+    const overviewSection = screen.getByText('Campaign Overview').closest('section');
+    expect(overviewSection).toHaveTextContent('9 Campaign(s)');
+    expect(overviewSection).toHaveTextContent('Total9');
+    expect(overviewSection).toHaveTextContent('Draft3');
+    expect(overviewSection).toHaveTextContent('Active2');
+    expect(overviewSection).toHaveTextContent('Paused1');
+    expect(overviewSection).toHaveTextContent('Completed2');
+    expect(overviewSection).toHaveTextContent('Cancelled1');
+
+    expect(within(overviewSection).getByRole('link', { name: 'January Tamil Bootcamp' })).toHaveAttribute(
+      'href',
+      '/campaigns/camp-101'
+    );
+    expect(within(overviewSection).getByRole('link', { name: /view all/i })).toHaveAttribute(
+      'href',
+      '/campaigns'
+    );
+    expect(within(overviewSection).getAllByText('—').length).toBeGreaterThanOrEqual(2);
+
+    // Quick Action: Create Campaign links to /campaigns?create=1 for Admin with campaigns:create
+    const createCampaignLink = screen.getByRole('link', { name: /create campaign/i });
+    expect(createCampaignLink).toHaveAttribute('href', '/campaigns?create=1');
+
+    // Recent Activities -> Campaigns tab shows real campaign event without fake call numbers
+    const activitySection = screen.getByText('Recent Activities').closest('section');
+    await user.click(within(activitySection).getByRole('button', { name: 'Campaigns' }));
+    expect(within(activitySection).getByText('CAMPAIGN_ACTIVATED')).toBeInTheDocument();
+
+    // Call KPIs stay unavailable ('—')
+    const kpiSection = screen.getByRole('region', { name: /key performance indicators/i });
+    expect(within(kpiSection).getAllByText('—')).toHaveLength(6);
+  });
+
+  it('handles empty live Campaign Overview safely and blocks Create Campaign link when campaigns:create is missing', async () => {
+    const adminWithoutCampaignCreate = {
+      ...ADMIN_USER,
+      permissions: [...ADMIN_USER.permissions, 'campaigns:read'],
+    };
+
+    const emptyCampaignPayload = buildOverviewPayload({
+      moduleAvailability: {
+        auth: true,
+        leads: true,
+        campaigns: true,
+        aiAgents: false,
+        calls: false,
+      },
+      campaignOverview: {
+        available: true,
+        requiredModule: 'Campaign Management',
+        summary: { totalCampaigns: 0, draft: 0, active: 0, paused: 0, completed: 0, cancelled: 0 },
+        items: [],
+      },
+    });
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/auth/me') return { data: { user: adminWithoutCampaignCreate } };
+      if (url === '/auth/csrf-token') return { data: { csrfToken: 'admin-csrf' } };
+      if (url === '/dashboard/overview') return { data: emptyCampaignPayload };
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    renderAt('/dashboard');
+
+    await screen.findByText(/no campaigns in this range/i);
+    const overviewSection = screen.getByText('Campaign Overview').closest('section');
+    expect(within(overviewSection).getByText(/no campaigns in this range/i)).toBeInTheDocument();
+
+    expect(screen.queryByRole('link', { name: /create campaign/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /create campaign/i })).toBeInTheDocument();
+  });
+
+  it('renders live AI Agent & Knowledge overview metrics, Recent AI Agent activities, and Manage AI Agent quick action while keeping Calls unavailable', async () => {
+    const user = userEvent.setup();
+    const adminWithAgents = {
+      ...ADMIN_USER,
+      permissions: [...ADMIN_USER.permissions, 'agents:read', 'agents:create'],
+    };
+
+    const aiPayload = buildOverviewPayload({
+      moduleAvailability: {
+        auth: true,
+        leads: true,
+        campaigns: true,
+        aiAgents: true,
+        calls: false,
+      },
+      aiAgentOverview: {
+        available: true,
+        requiredModule: 'AI Agent Management',
+        summary: {
+          totalAgents: 6,
+          active: 2,
+          inactive: 1,
+          draft: 2,
+          archived: 1,
+          unsyncedPending: 1,
+        },
+        knowledgeSummary: {
+          available: true,
+          totalSeries: 4,
+          totalVersions: 9,
+          approved: 5,
+          draft: 1,
+          archived: 3,
+        },
+      },
+      recentActivities: {
+        ...buildOverviewPayload().recentActivities,
+        aiAgents: [
+          {
+            _id: 'agent-evt-1',
+            action: 'AGENT_ACTIVATED',
+            status: 'success',
+            actorEmail: 'admin@wegrow.local',
+            actorRole: 'admin',
+            resourceType: 'ai_agent',
+            createdAt: '2026-12-12T08:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/auth/me') return { data: { user: adminWithAgents } };
+      if (url === '/auth/csrf-token') return { data: { csrfToken: 'admin-csrf' } };
+      if (url === '/dashboard/overview') return { data: aiPayload };
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    renderAt('/dashboard');
+
+    await screen.findByText('AI Agents (6)');
+    const aiSection = screen.getByRole('region', {
+      name: /ai agents and knowledge overview/i,
+    });
+    expect(aiSection).toHaveTextContent('AI Agents (6)');
+    expect(aiSection).toHaveTextContent('Total Agents6');
+    expect(aiSection).toHaveTextContent('Active2');
+    expect(aiSection).toHaveTextContent('Inactive1');
+    expect(aiSection).toHaveTextContent('Draft2');
+    expect(aiSection).toHaveTextContent('Archived1');
+    expect(aiSection).toHaveTextContent('Unsynced1');
+
+    expect(aiSection).toHaveTextContent('Knowledge Base (9 Versions)');
+    expect(aiSection).toHaveTextContent('Series4');
+    expect(aiSection).toHaveTextContent('Versions9');
+    expect(aiSection).toHaveTextContent('Approved5');
+    expect(aiSection).toHaveTextContent('Draft1');
+    expect(aiSection).toHaveTextContent('Archived3');
+
+    const manageAgentLink = screen.getByRole('link', { name: /manage ai agent/i });
+    expect(manageAgentLink).toHaveAttribute('href', '/agents');
+
+    const activitySection = screen.getByText('Recent Activities').closest('section');
+    await user.click(within(activitySection).getByRole('button', { name: 'AI Agents' }));
+    expect(within(activitySection).getByText('AGENT_ACTIVATED')).toBeInTheDocument();
+
+    // Call KPIs stay unavailable ('—')
+    const kpiSection = screen.getByRole('region', { name: /key performance indicators/i });
+    expect(within(kpiSection).getAllByText('—')).toHaveLength(6);
+  });
 });

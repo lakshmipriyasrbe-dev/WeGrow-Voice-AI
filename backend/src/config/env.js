@@ -62,6 +62,23 @@ const env = {
   INITIAL_ADMIN_NAME: process.env.INITIAL_ADMIN_NAME || 'WeGrow Admin',
   INITIAL_ADMIN_EMAIL: process.env.INITIAL_ADMIN_EMAIL || '',
   INITIAL_ADMIN_PASSWORD: process.env.INITIAL_ADMIN_PASSWORD || '',
+
+  UPLOAD_DIR: path.resolve(__dirname, '../../', process.env.UPLOAD_DIR || './uploads'),
+  MAX_UPLOAD_SIZE_MB: parsePositiveInt(process.env.MAX_UPLOAD_SIZE_MB, 10),
+  MAX_IMPORT_ROWS: parsePositiveInt(process.env.MAX_IMPORT_ROWS, 5000),
+  IMPORT_PREVIEW_TTL_MINUTES: parsePositiveInt(process.env.IMPORT_PREVIEW_TTL_MINUTES, 60),
+  TEMP_UPLOAD_RETENTION_HOURS: parsePositiveInt(process.env.TEMP_UPLOAD_RETENTION_HOURS, 24),
+
+  FASTAPI_BASE_URL: String(process.env.FASTAPI_BASE_URL || 'http://localhost:8000')
+    .trim()
+    .replace(/\/+$/, ''),
+  INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || '',
+  INTERNAL_SERVICE_TIMEOUT_MS: parsePositiveInt(process.env.INTERNAL_SERVICE_TIMEOUT_MS, 5000),
+  INTERNAL_SPEECH_TURN_TIMEOUT_MS: parsePositiveInt(
+    process.env.INTERNAL_SPEECH_TURN_TIMEOUT_MS,
+    15000
+  ),
+  INTERNAL_AUTH_MAX_SKEW_SECONDS: parsePositiveInt(process.env.INTERNAL_AUTH_MAX_SKEW_SECONDS, 60),
 };
 
 function validateRequiredEnv() {
