@@ -709,3 +709,140 @@ def test_transcript_validation_provider_failures_timeout_size_cap_and_log_privac
         assert "RIFF" not in logs
     finally:
         internal_logger.removeHandler(handler)
+
+
+def test_step6e_multilingual_kb_opt_out_ambiguous_and_handover_scenarios():
+    app = _make_app()
+    session_id = "67b000000000000000000005"
+    path = f"/internal/v1/calls/{session_id}/speech-turns"
+
+    with TestClient(app) as client:
+        # 1. Knowledge-grounded fee responses in Tamil, English, and Tanglish
+        for idx, (scenario, lang, hint) in enumerate(
+            [
+                ("tamil_fees", "ta", "ta"),
+                ("english_fees", "en", "en"),
+                ("tanglish_fees", "ta-en", "ta-en"),
+            ],
+            start=1,
+        ):
+            payload = _build_speech_turn_payload(
+                session_id=session_id,
+                turn_id=f"turn_6e_kb_{idx}",
+                turn_index=idx,
+                request_id=f"req_6e_kb_{idx}",
+                language_hint=hint,
+                language=lang,
+                stt_metadata={"mock_scenario": scenario},
+            )
+            raw = json.dumps(payload).encode("utf-8")
+            res = client.post(
+                path,
+                content=raw,
+                headers=_sign_request(path, raw, nonce=f"nonce_6e_kb_{idx:04d}"),
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["detectedLanguage"] == lang
+            assert "kb_fees_6d" in body["citedKnowledgeIds"]
+            assert body["optOutDetected"] is False
+            assert body["ambiguousRefusal"] is False
+            assert body["requiresHumanHandover"] is False
+            assert body["llmEnabled"] is False
+            assert body["sttEnabled"] is False
+            assert body["ttsEnabled"] is False
+            out_bytes = base64.b64decode(body["tts"]["outputAudioBase64"], validate=True)
+            assert hashlib.sha256(out_bytes).hexdigest() == body["pipelineMeta"]["output_audio_sha256"]
+
+        # 2. Explicit opt-out across EN / TA / Tanglish
+        for idx, (scenario, lang, hint) in enumerate(
+            [
+                ("opt_out_en", "en", "en"),
+                ("opt_out_ta", "ta", "ta"),
+                ("opt_out_tanglish", "ta-en", "ta-en"),
+            ],
+            start=1,
+        ):
+            payload = _build_speech_turn_payload(
+                session_id=session_id,
+                turn_id=f"turn_6e_opt_{idx}",
+                turn_index=idx + 3,
+                request_id=f"req_6e_opt_{idx}",
+                language_hint=hint,
+                language=lang,
+                stt_metadata={"mock_scenario": scenario},
+            )
+            raw = json.dumps(payload).encode("utf-8")
+            res = client.post(
+                path,
+                content=raw,
+                headers=_sign_request(path, raw, nonce=f"nonce_6e_opt_{idx:04d}"),
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["optOutDetected"] is True
+            assert body["optOutConfidence"] == "explicit"
+            assert body["ambiguousRefusal"] is False
+            assert body["conversationStage"] == "opted_out"
+            assert body["citedKnowledgeIds"] == []
+
+        # 3. Ambiguous refusals across EN / TA / Tanglish (must NOT set optOutDetected)
+        for idx, (scenario, lang, hint) in enumerate(
+            [
+                ("ambiguous_refusal_en", "en", "en"),
+                ("ambiguous_refusal_ta", "ta", "ta"),
+                ("ambiguous_refusal_tanglish", "ta-en", "ta-en"),
+            ],
+            start=1,
+        ):
+            payload = _build_speech_turn_payload(
+                session_id=session_id,
+                turn_id=f"turn_6e_amb_{idx}",
+                turn_index=idx + 6,
+                request_id=f"req_6e_amb_{idx}",
+                language_hint=hint,
+                language=lang,
+                stt_metadata={"mock_scenario": scenario},
+            )
+            raw = json.dumps(payload).encode("utf-8")
+            res = client.post(
+                path,
+                content=raw,
+                headers=_sign_request(path, raw, nonce=f"nonce_6e_amb_{idx:04d}"),
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ambiguousRefusal"] is True
+            assert body["optOutDetected"] is False
+            assert body["optOutConfidence"] == "ambiguous"
+            assert body["requiresHumanHandover"] is False
+
+        # 4. Human handover across EN / TA / Tanglish
+        for idx, (scenario, lang, hint) in enumerate(
+            [
+                ("handover_en", "en", "en"),
+                ("handover_ta", "ta", "ta"),
+                ("handover_tanglish", "ta-en", "ta-en"),
+            ],
+            start=1,
+        ):
+            payload = _build_speech_turn_payload(
+                session_id=session_id,
+                turn_id=f"turn_6e_handover_{idx}",
+                turn_index=idx + 9,
+                request_id=f"req_6e_ho_{idx}",
+                language_hint=hint,
+                language=lang,
+                stt_metadata={"mock_scenario": scenario},
+            )
+            raw = json.dumps(payload).encode("utf-8")
+            res = client.post(
+                path,
+                content=raw,
+                headers=_sign_request(path, raw, nonce=f"nonce_6e_ho_{idx:04d}"),
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["requiresHumanHandover"] is True
+            assert body["conversationStage"] == "handover"
+            assert body["optOutDetected"] is False

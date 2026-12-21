@@ -156,3 +156,16 @@
 
 - **Current Stage:** Keep telephony provider integration **modular and generic** via an adapter interface in `ai-engine/app/telephony/`.
 - **Selection Timing:** Evaluate Indian-compatible providers (e.g., Exotel, Plivo, Twilio, Knowlarity, Ozonetel) and verify DLT/TRAI compliance during the Telephony Integration phase.
+
+---
+
+## 12. Module 6 Step 6E – Simulated Speech E2E Scope, Privacy & Test Environment
+
+- **Verified End-to-End Flow:** `Student simulated audio -> Node.js /api/calls/:id/speech-turns -> Python FastAPI HMAC bridge -> MockSTTProvider -> KnowledgeGroundedConversationEngine -> MockTTSProvider -> Output Audio Validation -> Node.js MongoDB Persistence -> GET /api/calls/:id/turns`.
+- **Safety Locks & Mock Restrictions:** All 9 master safety flags (`LIVE_CALLING_ENABLED`, `RECORDING_ENABLED`, `STT_ENABLED`, `TTS_ENABLED`, `LLM_ENABLED`, `OPENAI_ENABLED`, `SARVAM_ENABLED`, `DIRECT_DB_ACCESS_ENABLED`, `RUN_OPENAI_MANUAL_TEST`) remain `false`; `mockScenario` / `ttsMockScenario` remain restricted strictly to `NODE_ENV=test`.
+- **Privacy Rules:** No raw audio bytes or Base64 waveforms are persisted in MongoDB; no unnecessary or unmasked sensitive PII is written to server logs or audit logs; automated tests use synthetic data.
+- **Deferred Scope / Known Limitations:** Frontend calling/audio simulator UI and Redis migration for multi-worker Python nonce/dedupe state remain deferred; Python replay-nonce and Step 5 turn-dedupe caches are single-instance in-memory in the current stage.
+- **Environment Requirements:**
+  - **MongoDB:** Replica set (`wegrow_voice_ai_test` for automated tests; `127.0.0.1:27017` default or ephemeral isolated `mongod --replSet` spawned by Step 6D/6E test suites). Standalone deployments fail closed with `503 TRANSACTIONS_UNSUPPORTED`.
+  - **Python FastAPI (`ai-engine/`):** Port `8000` (or ephemeral loopback test port), `APP_ENV=test`, `SIMULATION_ENDPOINTS_ENABLED=false`, `INTERNAL_SERVICE_SECRET` (>=32 chars matching Node.js). Run tests with `Set-Location D:\WeGrow-Voice-AI\ai-engine; .\.venv\Scripts\python.exe -m pytest -v`.
+  - **Node.js Backend (`backend/`):** Port `5000`, `NODE_ENV=test`, `FASTAPI_BASE_URL`, matching `INTERNAL_SERVICE_SECRET`, `INTERNAL_SPEECH_TURN_TIMEOUT_MS=15000`. Run E2E with `node --test tests/e2e-speech-step6e.test.js` and full sequential regression with `node --test --test-concurrency=1`.
