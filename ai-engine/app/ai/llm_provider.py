@@ -184,7 +184,17 @@ class MockLLMProvider(BaseLLMProvider):
         lowered = request.sanitized_student_message.lower()
         asks_human = any(
             kw in lowered
-            for kw in ("human", "counsellor", "counselor", "manager", "call back", "callback", "escalate")
+            for kw in (
+                "human",
+                "counsellor",
+                "counselor",
+                "manager",
+                "call back",
+                "callback",
+                "escalate",
+                "மனித ஆலோசகர்",
+                "ஆலோசகரிடம்",
+            )
         )
         asks_out_of_kb = any(
             kw in lowered

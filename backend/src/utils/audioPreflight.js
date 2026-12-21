@@ -360,13 +360,18 @@ function computeSpeechInputHash({
   audioFormat,
   sampleRate,
   channels,
+  languageHint = '',
   outputAudioFormat,
   outputSampleRate,
   outputChannels,
   voiceId,
   speakingRate,
   language,
+  mockScenario = '',
+  ttsMockScenario = '',
 }) {
+  const normalizeOptional = (val) => (val ? String(val).trim().toLowerCase() : '');
+
   return crypto
     .createHash('sha256')
     .update(
@@ -377,12 +382,15 @@ function computeSpeechInputHash({
         audioFormat: String(audioFormat),
         sampleRate: Number(sampleRate),
         channels: Number(channels),
+        languageHint: normalizeOptional(languageHint),
         outputAudioFormat: String(outputAudioFormat),
         outputSampleRate: Number(outputSampleRate),
         outputChannels: Number(outputChannels),
         voiceId: String(voiceId),
         speakingRate: Number(speakingRate),
         language: String(language),
+        mockScenario: normalizeOptional(mockScenario),
+        ttsMockScenario: normalizeOptional(ttsMockScenario),
       })
     )
     .digest('hex');

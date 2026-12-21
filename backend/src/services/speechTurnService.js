@@ -56,6 +56,8 @@ const TERMINAL_PYTHON_ERROR_CODES = new Set([
   'UNSUPPORTED_AUDIO_FORMAT',
   'INVALID_AUDIO_METADATA',
   'AUDIO_DURATION_EXCEEDED',
+  'INVALID_TTS_INPUT',
+  'UNSUPPORTED_VOICE',
   'VALIDATION_ERROR',
   'SESSION_ID_MISMATCH',
   'TURN_IDEMPOTENCY_CONFLICT',
@@ -811,12 +813,15 @@ async function processSimulatedSpeechTurn({
     audioFormat: validatedAudio.audioFormat,
     sampleRate: validatedAudio.sampleRate,
     channels: validatedAudio.channels,
+    languageHint: input.languageHint || '',
     outputAudioFormat: input.outputAudioFormat,
     outputSampleRate: input.outputSampleRate,
     outputChannels: input.outputChannels,
     voiceId: input.voiceId,
     speakingRate: input.speakingRate,
     language: effectiveLanguage,
+    mockScenario: input.mockScenario || '',
+    ttsMockScenario: input.ttsMockScenario || '',
   });
 
   // 1. Pre-lease fast idempotency check across ConversationTurn and SpeechTurnStaging
