@@ -1,6 +1,7 @@
 const { z } = require('zod');
 const mongoose = require('mongoose');
 const { CALL_EXECUTION_MODES } = require('../utils/callingCompliance');
+const CallSession = require('../models/CallSession');
 
 const objectIdStringSchema = z
   .string()
@@ -64,9 +65,23 @@ const prepareDispatchSchema = z.object({
   fenceToken: z.coerce.number().int().min(1),
   dispatchIdempotencyKey: z.string().trim().min(8).max(160),
   mode: z.enum([...CALL_EXECUTION_MODES, 'live']).default('compliance_dry_run'),
+  dispatchMode: z.enum(['sync_legacy', 'async_webhook']).default('sync_legacy'),
+  callbackUrl: z.string().trim().max(500).optional(),
   correlationId: z.string().trim().min(4).max(128).optional(),
   simulationFailureMode: z.enum(SIMULATED_FAILURE_MODES).default('none'),
   terminateAfterSimulatedGreeting: z.boolean().default(true),
+  policy: callingPolicyOverrideSchema,
+});
+
+const dispatchNextQueueSchema = z.object({
+  campaignId: objectIdStringSchema.optional(),
+  workerId: z.string().trim().min(2).max(100),
+  leaseDurationMs: z.coerce.number().int().min(5000).max(300000).default(30000),
+  dispatchIdempotencyKey: idempotencyKeySchema,
+  mode: z.enum([...CALL_EXECUTION_MODES, 'live']).default('simulated_fastapi'),
+  callbackUrl: z.string().trim().max(500).optional(),
+  correlationId: z.string().trim().min(4).max(128).optional(),
+  simulationFailureMode: z.enum(SIMULATED_FAILURE_MODES).default('none'),
   policy: callingPolicyOverrideSchema,
 });
 
@@ -152,13 +167,81 @@ const recoverLeasesSchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 
+const runRecoverySchema = z
+  .object({
+    campaignId: objectIdStringSchema.optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    includeExhausted: z.boolean().default(false),
+  })
+  .strict();
+
+const recoverStaleCallsSchema = z
+  .object({
+    campaignId: objectIdStringSchema.optional(),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+  })
+  .strict();
+
+const cancelCallSessionSchema = z
+  .object({
+    reason: z.string().trim().max(300).optional().default(''),
+  })
+  .strict();
+
+const updateCallFollowUpSchema = z
+  .object({
+    followUpStatus: z.enum(CallSession.FOLLOW_UP_STATUSES),
+    followUpNotes: z.string().trim().max(600).optional(),
+  })
+  .strict();
+
+const optionalQueryBooleanSchema = z.preprocess((val) => {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'boolean') return val;
+  const lowered = String(val).trim().toLowerCase();
+  if (lowered === 'true') return true;
+  if (lowered === 'false') return false;
+  return val;
+}, z.boolean().optional());
+
+const listCallsQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).max(100000).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    campaignId: objectIdStringSchema.optional(),
+    leadId: objectIdStringSchema.optional(),
+    agentId: objectIdStringSchema.optional(),
+    status: z.enum(CallSession.CALL_SESSION_STATUSES).optional(),
+    telephonyState: z.enum(CallSession.TELEPHONY_STATES).optional(),
+    followUpStatus: z.enum(CallSession.FOLLOW_UP_STATUSES).optional(),
+    requiresHumanHandover: optionalQueryBooleanSchema,
+    optOutDetected: optionalQueryBooleanSchema,
+    dateFrom: z.coerce.date().optional(),
+    dateTo: z.coerce.date().optional(),
+    search: z.string().trim().max(100).optional(),
+  })
+  .strict()
+  .refine(
+    (data) => !data.dateFrom || !data.dateTo || data.dateFrom.getTime() <= data.dateTo.getTime(),
+    {
+      message: 'dateFrom must be earlier than or equal to dateTo.',
+      path: ['dateFrom'],
+    }
+  );
+
 module.exports = {
   complianceCheckInputSchema,
   enqueueCallSchema,
   acquireLeaseSchema,
   prepareDispatchSchema,
+  dispatchNextQueueSchema,
   scheduleRetrySchema,
   recoverLeasesSchema,
+  runRecoverySchema,
+  recoverStaleCallsSchema,
+  cancelCallSessionSchema,
+  updateCallFollowUpSchema,
+  listCallsQuerySchema,
   processConversationTurnSchema,
   processSpeechTurnFieldsSchema,
   listConversationTurnsQuerySchema,

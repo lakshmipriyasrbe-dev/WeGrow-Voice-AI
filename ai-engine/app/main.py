@@ -8,15 +8,16 @@ from app.ai.openai_provider import select_conversation_provider
 from app.ai.prompt_builder import PromptBuilder
 from app.ai.retriever import KnowledgeRetriever
 from app.config.settings import Settings, get_settings
-from app.routers import health, internal, simulation
+from app.routers import health, internal, simulation, webhooks
 from app.services.call_execution_service import CallExecutionService
+from app.services.node_callback_client import NodeCallbackClient
 from app.speech import (
     DisabledSpeechPlaceholder,
     MockSTTProvider,
     MockTTSProvider,
     SpeechConversationPipelineService,
 )
-from app.telephony.simulated_adapter import SimulatedTelephonyAdapter
+from app.telephony.registry import TelephonyAdapterRegistry
 from app.utils.exceptions import (
     AiEngineError,
     ai_engine_error_handler,
@@ -32,7 +33,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or get_settings()
     logger = configure_logging(settings.log_level)
 
-    telephony_adapter = SimulatedTelephonyAdapter()
+    replay_nonce_store = ReplayNonceStore(
+        max_entries=settings.internal_replay_nonce_max_entries
+    )
+    telephony_registry = TelephonyAdapterRegistry(
+        settings=settings,
+        nonce_store=replay_nonce_store,
+    )
+    telephony_adapter = telephony_registry.resolve_active_adapter()
     conversation_engine = PlaceholderConversationEngine()
     grounded_conversation_engine = KnowledgeGroundedConversationEngine(
         llm_provider=select_conversation_provider(settings),
@@ -49,13 +57,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         conversation_engine=grounded_conversation_engine,
         tts_provider=MockTTSProvider(),
     )
-    replay_nonce_store = ReplayNonceStore(
-        max_entries=settings.internal_replay_nonce_max_entries
-    )
+    node_callback_client = NodeCallbackClient(settings=settings)
     call_execution_service = CallExecutionService(
         telephony_adapter=telephony_adapter,
         conversation_engine=conversation_engine,
         speech_processor=speech_processor,
+        callback_client=node_callback_client,
     )
 
     @asynccontextmanager
@@ -80,7 +87,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     )
 
     app.state.settings = settings
+    app.state.telephony_registry = telephony_registry
     app.state.telephony_adapter = telephony_adapter
+    app.state.node_callback_client = node_callback_client
     app.state.conversation_engine = conversation_engine
     app.state.grounded_conversation_engine = grounded_conversation_engine
     app.state.speech_processor = speech_processor
@@ -95,6 +104,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(simulation.router)
     app.include_router(internal.router)
+    app.include_router(webhooks.router)
 
     return app
 

@@ -133,7 +133,7 @@ async def initialize_simulated_session(
     request: Request,
 ) -> SimulatedExecutionSessionResponse:
     service = _get_execution_service(request)
-    return await service.initialize_session(payload)
+    return await service.initialize_session(payload, legacy_failure_state=True)
 
 
 @router.post(
@@ -161,7 +161,9 @@ async def terminate_simulated_session(
     request: Request,
 ) -> SimulatedExecutionSessionResponse:
     service = _get_execution_service(request)
-    return await service.terminate_session(call_session_id, payload)
+    return await service.terminate_session(
+        call_session_id, payload, legacy_failure_state=True
+    )
 
 
 @router.get(

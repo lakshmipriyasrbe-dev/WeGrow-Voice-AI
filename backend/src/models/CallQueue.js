@@ -189,6 +189,12 @@ const callQueueSchema = new mongoose.Schema(
       trim: true,
       maxlength: 300,
     },
+    terminalReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
     completedAt: {
       type: Date,
       default: null,

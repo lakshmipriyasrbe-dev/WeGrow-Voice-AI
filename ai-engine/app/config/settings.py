@@ -10,6 +10,51 @@ ALLOWED_APP_ENVS: Tuple[str, ...] = ("unconfigured", "development", "test", "sta
 PERMITTED_SIMULATION_ENVS: Tuple[str, ...] = ("development", "test")
 MIN_INTERNAL_SECRET_LENGTH = 32
 PLACEHOLDER_INTERNAL_SECRET = "change_this_to_a_shared_internal_secret"
+PLACEHOLDER_EXACT_VALUES: Tuple[str, ...] = (
+    PLACEHOLDER_INTERNAL_SECRET,
+    "replace_with_a_strong_shared_secret",
+    "your_internal_service_secret_here",
+)
+PLACEHOLDER_PREFIXES: Tuple[str, ...] = (
+    "change_me",
+    "change-me",
+    "changeme",
+    "change_this",
+    "change-this",
+    "changethis",
+    "replace_me",
+    "replace-me",
+    "replaceme",
+    "replace_this",
+    "replace-this",
+    "replace_with",
+    "replace-with",
+    "placeholder_",
+    "placeholder-",
+    "your_secret",
+    "your-secret",
+    "your_internal",
+    "example_secret",
+    "example-secret",
+    "dummy_secret",
+    "dummy-secret",
+    "todo_",
+    "todo-",
+)
+
+
+def is_valid_shared_secret(raw: str | None) -> str:
+    cleaned = str(raw or "").strip()
+    if len(cleaned) < MIN_INTERNAL_SECRET_LENGTH:
+        return ""
+    lower = cleaned.lower()
+    if lower in PLACEHOLDER_EXACT_VALUES:
+        return ""
+    if any(lower.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES):
+        return ""
+    if len(set(cleaned)) < 6:
+        return ""
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -46,6 +91,26 @@ class Settings(BaseSettings):
     )
     node_callback_url: str = Field(
         default="http://localhost:5000/api/internal/call-events", alias="NODE_CALLBACK_URL"
+    )
+    node_callback_timeout_seconds: float = Field(
+        default=5.0, ge=0.5, le=30.0, alias="NODE_CALLBACK_TIMEOUT_SECONDS"
+    )
+    node_callback_max_attempts: int = Field(
+        default=4, ge=1, le=6, alias="NODE_CALLBACK_MAX_ATTEMPTS"
+    )
+
+    # Module 7 Stage 1B Telephony Webhook & Timeout Configuration
+    telephony_webhook_secret: str = Field(
+        default="", alias="TELEPHONY_WEBHOOK_SECRET", repr=False
+    )
+    telephony_webhook_previous_secret: str = Field(
+        default="", alias="TELEPHONY_WEBHOOK_PREVIOUS_SECRET", repr=False
+    )
+    telephony_webhook_max_skew_seconds: int = Field(
+        default=60, ge=5, le=300, alias="TELEPHONY_WEBHOOK_MAX_SKEW_SECONDS"
+    )
+    telephony_connect_timeout_seconds: float = Field(
+        default=5.0, ge=0.5, le=30.0, alias="TELEPHONY_CONNECT_TIMEOUT_SECONDS"
     )
 
     # Step 3 Safety Locks: these capabilities MUST remain disabled until later approved steps.
@@ -161,21 +226,26 @@ class Settings(BaseSettings):
         candidates = [self.internal_service_secret, self.internal_service_previous_secret]
         valid: list[str] = []
         for raw in candidates:
-            cleaned = str(raw or "").strip()
-            if (
-                len(cleaned) >= MIN_INTERNAL_SECRET_LENGTH
-                and cleaned != PLACEHOLDER_INTERNAL_SECRET
-            ):
-                if cleaned not in valid:
-                    valid.append(cleaned)
+            cleaned = is_valid_shared_secret(raw)
+            if cleaned and cleaned not in valid:
+                valid.append(cleaned)
         return valid
 
     def is_internal_hmac_configured(self) -> bool:
-        primary = str(self.internal_service_secret or "").strip()
-        return (
-            len(primary) >= MIN_INTERNAL_SECRET_LENGTH
-            and primary != PLACEHOLDER_INTERNAL_SECRET
-        )
+        return bool(is_valid_shared_secret(self.internal_service_secret))
+
+    def get_valid_telephony_webhook_secrets(self) -> list[str]:
+        """Returns configured valid non-placeholder webhook secrets (current + previous)."""
+        candidates = [
+            self.telephony_webhook_secret,
+            self.telephony_webhook_previous_secret,
+        ]
+        valid: list[str] = []
+        for raw in candidates:
+            cleaned = is_valid_shared_secret(raw)
+            if cleaned and cleaned not in valid:
+                valid.append(cleaned)
+        return valid
 
     def simulation_config_summary(self) -> dict[str, object]:
         return {

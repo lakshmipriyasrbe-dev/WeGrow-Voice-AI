@@ -8,10 +8,16 @@ const {
 
 const CALL_ATTEMPT_STATUSES = Object.freeze([
   'prepared',
-  'blocked',
-  'interrupted',
+  'ringing',
+  'answered',
+  'busy',
+  'no_answer',
+  'rejected',
+  'completed',
   'failed',
   'cancelled',
+  'interrupted',
+  'blocked',
   'simulated_completed',
 ]);
 
@@ -114,6 +120,23 @@ const callAttemptSchema = new mongoose.Schema(
       default: '',
       trim: true,
       maxlength: 128,
+    },
+    providerName: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 80,
+    },
+    providerHangupCode: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 80,
+    },
+    durationSeconds: {
+      type: Number,
+      default: null,
+      min: 0,
     },
     logicalIdempotencyKey: {
       type: String,

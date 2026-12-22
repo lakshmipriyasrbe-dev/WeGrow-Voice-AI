@@ -3,6 +3,7 @@ const { connectDB, disconnectDB } = require('./config/db');
 const { createApp } = require('./app');
 const { syncBootstrapAdminPermissions } = require('./utils/seedAdmin');
 const { probeMongoTransactionSupport } = require('./utils/mongoTransaction');
+const { createRecoverySweeper } = require('./services/callingComplianceService');
 
 async function startServer() {
   validateRequiredEnv();
@@ -20,6 +21,16 @@ async function startServer() {
     );
   }
 
+  let recoverySweeper = null;
+  if (txCapability.supported && env.RECOVERY_SWEEPER_ENABLED) {
+    recoverySweeper = createRecoverySweeper({
+      intervalMs: env.RECOVERY_SWEEPER_INTERVAL_MS,
+      batchLimit: env.RECOVERY_SWEEPER_BATCH_LIMIT,
+    });
+    recoverySweeper.start();
+    void recoverySweeper.runOnce();
+  }
+
   const app = createApp();
   const server = app.listen(env.PORT, () => {
     console.log(`WeGrow Voice AI backend listening on port ${env.PORT} (${env.NODE_ENV})`);
@@ -27,6 +38,9 @@ async function startServer() {
 
   async function shutdown(signal) {
     console.log(`Received ${signal}. Shutting down gracefully...`);
+    if (recoverySweeper) {
+      recoverySweeper.stop();
+    }
     server.close(async () => {
       await disconnectDB();
       process.exit(0);

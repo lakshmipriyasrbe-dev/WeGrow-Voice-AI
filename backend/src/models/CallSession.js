@@ -15,7 +15,41 @@ const CALL_SESSION_STATUSES = Object.freeze([
   'failed',
 ]);
 
+const TELEPHONY_STATES = Object.freeze([
+  'not_applicable',
+  'initiating',
+  'initiated',
+  'ringing',
+  'answered',
+  'in_progress',
+  'handover',
+  'opted_out',
+  'completed',
+  'busy',
+  'no_answer',
+  'rejected',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
+
+const FOLLOW_UP_STATUSES = Object.freeze([
+  'pending',
+  'scheduled',
+  'completed',
+  'not_required',
+]);
+
+const PROVIDER_TERMINATION_STATUSES = Object.freeze([
+  'none',
+  'pending',
+  'failed',
+  'completed',
+  'lost_on_restart',
+]);
+
 const ACTIVE_SESSION_STATUSES = Object.freeze(['prepared']);
+const { redactPiiFromText } = require('../utils/callingPrivacy');
 
 const callSessionSchema = new mongoose.Schema(
   {
@@ -132,6 +166,76 @@ const callSessionSchema = new mongoose.Schema(
       trim: true,
       maxlength: 128,
     },
+    telephonyProvider: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 80,
+    },
+    telephonyState: {
+      type: String,
+      enum: TELEPHONY_STATES,
+      default: 'not_applicable',
+      required: true,
+    },
+    engineProcessInstanceId: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 128,
+    },
+    engineStartedAt: {
+      type: Date,
+      default: null,
+    },
+    lastWebhookSequence: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    lastWebhookAt: {
+      type: Date,
+      default: null,
+    },
+    ringingAt: {
+      type: Date,
+      default: null,
+    },
+    answeredAt: {
+      type: Date,
+      default: null,
+    },
+    durationSeconds: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    hangupCause: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 120,
+    },
+    followUpStatus: {
+      type: String,
+      enum: FOLLOW_UP_STATUSES,
+      default: 'pending',
+    },
+    followUpNotes: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 600,
+    },
+    followUpUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    followUpUpdatedAt: {
+      type: Date,
+      default: null,
+    },
     simulatedLifecycleState: {
       type: String,
       default: '',
@@ -217,6 +321,11 @@ const callSessionSchema = new mongoose.Schema(
       trim: true,
       maxlength: 160,
     },
+    dispatchRequestHash: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     idempotentReplayFromEngine: {
       type: Boolean,
       default: false,
@@ -286,6 +395,80 @@ const callSessionSchema = new mongoose.Schema(
       trim: true,
       maxlength: 300,
     },
+    terminalReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
+    pendingProviderTermination: {
+      type: Boolean,
+      default: false,
+    },
+    providerTerminationStatus: {
+      type: String,
+      enum: PROVIDER_TERMINATION_STATUSES,
+      default: 'none',
+    },
+    providerTerminationReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
+    providerTerminationRequestedAt: {
+      type: Date,
+      default: null,
+    },
+    providerTerminationCompletedAt: {
+      type: Date,
+      default: null,
+    },
+    providerTerminationAttempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    providerTerminationLastError: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
+    terminationClaimToken: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 128,
+    },
+    terminationClaimedUntil: {
+      type: Date,
+      default: null,
+    },
+    terminationClaimedBy: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 128,
+    },
+    terminationNextRetryAt: {
+      type: Date,
+      default: null,
+    },
+    terminationRetryExhausted: {
+      type: Boolean,
+      default: false,
+    },
+    providerRestartDetectedAt: {
+      type: Date,
+      default: null,
+    },
+    providerLostEngineInstanceId: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 128,
+    },
     dispatchedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -312,6 +495,9 @@ const callSessionSchema = new mongoose.Schema(
       transform(_doc, ret) {
         delete ret.__v;
         delete ret.dialedMobileHash;
+        delete ret.dispatchRequestHash;
+        delete ret.pendingTurnLeaseToken;
+        delete ret.terminationClaimToken;
         return ret;
       },
     },
@@ -320,6 +506,22 @@ const callSessionSchema = new mongoose.Schema(
 
 callSessionSchema.pre('validate', function enforceSessionInvariants(next) {
   try {
+    if (this.followUpNotes) {
+      this.followUpNotes = redactPiiFromText(this.followUpNotes).trim().slice(0, 600);
+    }
+    if (this.terminalReason) {
+      this.terminalReason = redactPiiFromText(this.terminalReason).trim().slice(0, 300);
+    }
+    if (this.providerTerminationReason) {
+      this.providerTerminationReason = redactPiiFromText(this.providerTerminationReason)
+        .trim()
+        .slice(0, 300);
+    }
+    if (this.providerTerminationLastError) {
+      this.providerTerminationLastError = redactPiiFromText(this.providerTerminationLastError)
+        .trim()
+        .slice(0, 300);
+    }
     enforceImmutableComplianceInvariants(this, { allowBlocked: this.status === 'blocked' });
     return next();
   } catch (err) {
@@ -338,12 +540,29 @@ callSessionSchema.index(
     },
   }
 );
+callSessionSchema.index({ providerCallId: 1 }, { sparse: true });
 callSessionSchema.index({ leadId: 1, createdAt: -1 });
 callSessionSchema.index({ campaignId: 1, createdAt: -1 });
 callSessionSchema.index({ status: 1, heartbeatAt: 1 });
+callSessionSchema.index({ createdAt: -1 });
+callSessionSchema.index({ followUpStatus: 1, createdAt: -1 });
+callSessionSchema.index({ telephonyState: 1, createdAt: -1 });
+callSessionSchema.index(
+  {
+    pendingProviderTermination: 1,
+    providerTerminationStatus: 1,
+    terminationRetryExhausted: 1,
+    terminationNextRetryAt: 1,
+    terminationClaimedUntil: 1,
+  },
+  { partialFilterExpression: { pendingProviderTermination: true } }
+);
 
 const CallSession = mongoose.model('CallSession', callSessionSchema);
 CallSession.CALL_SESSION_STATUSES = CALL_SESSION_STATUSES;
 CallSession.ACTIVE_SESSION_STATUSES = ACTIVE_SESSION_STATUSES;
+CallSession.TELEPHONY_STATES = TELEPHONY_STATES;
+CallSession.FOLLOW_UP_STATUSES = FOLLOW_UP_STATUSES;
+CallSession.PROVIDER_TERMINATION_STATUSES = PROVIDER_TERMINATION_STATUSES;
 
 module.exports = CallSession;

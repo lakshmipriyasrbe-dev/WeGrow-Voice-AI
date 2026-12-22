@@ -131,6 +131,31 @@ const campaignSchema = new mongoose.Schema(
       maxlength: 300,
       default: '',
     },
+    defaultAgentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'AiAgent',
+      default: null,
+    },
+    callingPolicy: {
+      type: new mongoose.Schema(
+        {
+          maxAttemptsPerCampaignLead: {
+            type: Number,
+            min: 1,
+            max: 5,
+            default: null,
+          },
+          minAttemptCooldownMinutes: {
+            type: Number,
+            min: 5,
+            max: 10080,
+            default: null,
+          },
+        },
+        { _id: false }
+      ),
+      default: () => ({}),
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

@@ -14,6 +14,7 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key-minimum-
 process.env.CSRF_SECRET = process.env.CSRF_SECRET || 'test-csrf-secret-key-minimum-32-chars';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const { ROLES, getDefaultPermissionsForRole } = require('../src/config/permissions');
 const User = require('../src/models/User');
 const Lead = require('../src/models/Lead');
@@ -448,7 +449,7 @@ test('Node bridge handles timeouts, unavailable service, invalid schemas, and ze
 
 test('End-to-end signed Node.js <-> live Python FastAPI bridge, compliance, recovery, and PII safety', async (t) => {
   await acquireTestDbLock();
-  await connectDB(process.env.MONGODB_TEST_URI);
+  const rsHandle = await startIsolatedMongod({ replicaSet: true, rsName: 'rsStep4Test' });
   assertTestDatabase(mongoose.connection.client.s.url || process.env.MONGODB_TEST_URI);
 
   await Promise.all([
@@ -474,7 +475,7 @@ test('End-to-end signed Node.js <-> live Python FastAPI bridge, compliance, reco
     try {
       await cleanStep4Collections();
     } finally {
-      await disconnectDB();
+      await rsHandle.stop();
       releaseTestDbLock();
     }
   });

@@ -565,6 +565,49 @@ async function prepareOpenSimulatedSession({ admin, campaign, lead, agent }) {
   return dispatchRes.callSession;
 }
 
+async function prepareStandalonePreparedSession({ admin, campaign, lead, agent }) {
+  const istNow = new Date('2026-06-15T06:00:00.000Z');
+  const enq = await enqueueCompliantCall({
+    actor: admin,
+    payload: {
+      campaignId: String(campaign._id),
+      leadId: String(lead._id),
+      agentId: String(agent._id),
+      idempotencyKey: `idem_enq_sa_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+    },
+    now: istNow,
+  });
+  const q = enq.queueItem;
+  const sess = await CallSession.create({
+    callQueueId: q._id,
+    campaignId: q.campaignId,
+    campaignLeadId: q.campaignLeadId,
+    leadId: q.leadId,
+    agentId: q.agentId,
+    agentVersionId: q.agentVersionId,
+    agentVersion: q.agentVersion,
+    agentSnapshotHash: q.agentSnapshotHash,
+    linkedKnowledgeVersions: q.linkedKnowledgeVersions,
+    consentSnapshot: q.consentSnapshot,
+    eligibilityDecision: q.eligibilityDecision,
+    dispatchIdempotencyKey: `idem_disp_sa_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+    operationId: `op_sa_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+    fenceToken: 1,
+    attemptNumber: 1,
+    direction: 'outbound',
+    executionMode: 'compliance_dry_run',
+    isSimulated: true,
+    telephonyState: 'not_applicable',
+    maskedMobile: q.maskedMobile,
+    dialedMobileHash: q.mobileHash,
+    dispatchedBy: admin._id,
+    status: 'prepared',
+    outcome: 'prepared_dry_run',
+  });
+  await CallQueue.updateOne({ _id: q._id }, { $set: { status: 'prepared', activeSessionId: sess._id } });
+  return sess;
+}
+
 test('Module 6 Step 5C: End-to-end Node durable turn persistence <-> live Python FastAPI bridge', async () => {
   await acquireTestDbLock();
   const port = await getFreePort();
@@ -1408,7 +1451,8 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
     const slowCompleted = await slowPromise;
     assert.equal(slowCompleted.studentTurn.turnSequence, 1);
     assert.equal(slowCompleted.assistantTurn.turnSequence, 2);
-    assert.equal(slowCompleted.callSession.pendingTurnLeaseToken, '');
+    assert.equal(slowCompleted.callSession.pendingTurnLeaseToken, undefined);
+    assert.equal((await CallSession.findById(slowCompleted.callSession._id).lean()).pendingTurnLeaseToken, '');
     assert.equal(slowCompleted.callSession.pendingTurnFenceToken, 1);
 
     // Part B: Stalled Worker A without heartbeat loses expired lease to Worker B -> Worker A gets STALE_TURN_LEASE
@@ -1830,7 +1874,8 @@ test('Module 6 Step 5C Part 2 & 3 (Final Correction): Deterministic expired leas
     const workerBResult = await workerBPromise;
     assert.equal(workerBResult.assistantTurn.content, 'Deterministic reply for turn_replacement_worker_b');
     assert.equal(workerBResult.callSession.lastTurnId, 'turn_replacement_worker_b');
-    assert.equal(workerBResult.callSession.pendingTurnLeaseToken, '');
+    assert.equal(workerBResult.callSession.pendingTurnLeaseToken, undefined);
+    assert.equal((await CallSession.findById(workerBResult.callSession._id).lean()).pendingTurnLeaseToken, '');
     assert.equal(workerBResult.callSession.pendingTurnFenceToken, 2);
     assert.equal(workerBResult.callSession.simulatedTurnCount, 1);
 
@@ -2061,7 +2106,8 @@ test('Module 6 Step 5C (Real MongoDB Replica-Set Transactions): Atomic fencing p
     releaseWorkerB();
     const resB = await workerBPromise;
     assert.equal(resB.callSession.lastTurnId, 'turn_rs_b_valid');
-    assert.equal(resB.callSession.pendingTurnLeaseToken, '');
+    assert.equal(resB.callSession.pendingTurnLeaseToken, undefined);
+    assert.equal((await CallSession.findById(resB.callSession._id).lean()).pendingTurnLeaseToken, '');
     assert.equal(resB.callSession.pendingTurnFenceToken, 2);
     assert.equal(resB.callSession.status, 'prepared');
     assert.equal(resB.assistantTurn.processingStatus, 'completed');
@@ -2361,7 +2407,7 @@ test('Module 6 Step 5C Mandatory Fail-Closed Tests A & B: Standalone MongoDB rej
       now: new Date('2026-06-16T07:00:00.000Z'),
     });
 
-    const callSession = await prepareOpenSimulatedSession(fixture);
+    const callSession = await prepareStandalonePreparedSession(fixture);
     const sessionId = String(callSession._id);
     const app = createApp({ enableLoginRateLimit: false });
     const adminToken = signAuthToken({
@@ -2470,6 +2516,9 @@ test('Module 6 Step 5C Mandatory Test C: Transaction startup error fails closed 
   try {
     await connectSharedReplicaSetDb();
 
+    const fixture = await seedFixture({ leadMobile: '+919876509902' });
+    const callSession = await prepareOpenSimulatedSession(fixture);
+
     // 1. Direct runInMongoTransaction fails closed if session.startTransaction throws IllegalOperation (code 20)
     let workFnCalled = false;
     let sessionEnded = false;
@@ -2504,8 +2553,6 @@ test('Module 6 Step 5C Mandatory Test C: Transaction startup error fails closed 
       assert.equal(sessionEnded, true);
 
       // 2. Also verify processSimulatedTurn fails closed & releases its lease cleanly if startTransaction throws code 20
-      const fixture = await seedFixture({ leadMobile: '+919876509902' });
-      const callSession = await prepareOpenSimulatedSession(fixture);
       let pythonCalls = 0;
 
       await assert.rejects(

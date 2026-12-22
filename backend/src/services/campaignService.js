@@ -1,10 +1,16 @@
 const mongoose = require('mongoose');
 const Campaign = require('../models/Campaign');
 const CampaignLead = require('../models/CampaignLead');
+const CallSession = require('../models/CallSession');
 const Lead = require('../models/Lead');
 const User = require('../models/User');
 const { ROLES, PERMISSIONS } = require('../config/permissions');
 const { recordAuditLog } = require('./auditService');
+const { isWriteConflictError, runInMongoTransaction } = require('../utils/mongoTransaction');
+const {
+  propagateCampaignStopInTx,
+  flushPendingProviderTerminations,
+} = require('./callingComplianceService');
 const { validateCampaignSchedule } = require('../utils/campaignSchedule');
 const {
   TERMINAL_CAMPAIGN_STATUSES,
@@ -432,8 +438,148 @@ async function transitionCampaignLifecycle({
   actor,
   req,
   now = new Date(),
+  bridgeService = undefined,
+  _testHooks = null,
 }) {
   assertValidObjectId(campaignId, 'campaign ID');
+
+  // Decision Q2 Option A: MongoDB replica-set transaction for campaign pause/cancel propagation only.
+  if (targetStatus === 'paused' || targetStatus === 'cancelled') {
+    let txResult = null;
+    for (let txAttempt = 1; txAttempt <= 6; txAttempt += 1) {
+      try {
+        txResult = await runInMongoTransaction(
+          async (session) => {
+            const existing = await Campaign.findById(campaignId).session(session).lean();
+            if (!existing) {
+              throw createHttpError(404, 'Campaign not found.');
+            }
+
+            const check = validateCampaignStatusTransition({
+              campaign: existing,
+              targetStatus,
+              eligibleLeadsCount: null,
+              confirmEmpty,
+              now,
+            });
+            if (!check.valid) {
+              throw createHttpError(check.statusCode, check.message, { code: check.code });
+            }
+
+            const timestampUpdates = {
+              status: targetStatus,
+              updatedBy: actor._id,
+            };
+            if (targetStatus === 'paused') {
+              timestampUpdates.pausedAt = now;
+            } else if (targetStatus === 'cancelled') {
+              timestampUpdates.cancelledAt = now;
+              if (reason) timestampUpdates.cancellationReason = reason;
+            }
+
+            const updated = await Campaign.findOneAndUpdate(
+              { _id: campaignId, status: { $in: allowedFromStatuses } },
+              { $set: timestampUpdates },
+              { new: true, session }
+            );
+
+            if (!updated) {
+              const current = await Campaign.findById(campaignId)
+                .select('status')
+                .session(session)
+                .lean();
+              if (!current) {
+                throw createHttpError(404, 'Campaign not found.');
+              }
+              throw createHttpError(
+                409,
+                `Concurrent state conflict: campaign is currently "${current.status}" and cannot transition to "${targetStatus}".`
+              );
+            }
+
+            const propagation = await propagateCampaignStopInTx({
+              campaignId: updated._id,
+              targetStatus,
+              reason,
+              actor,
+              req,
+              now,
+              session,
+            });
+
+            if (_testHooks && typeof _testHooks.beforeCampaignCommitInTx === 'function') {
+              await _testHooks.beforeCampaignCommitInTx({ session, updated, propagation });
+            }
+
+            await recordAuditLog({
+              req,
+              actor,
+              action: auditAction,
+              resourceType: 'campaign',
+              resourceId: updated._id,
+              status: 'success',
+              session,
+              details: {
+                fromStatus: existing.status,
+                toStatus: targetStatus,
+                ...(reason ? { hasReason: true } : {}),
+                cancelledQueueCount: propagation.cancelledQueueCount,
+                releasedLeaseQueueCount: propagation.releasedLeaseQueueCount,
+                parkedPendingTerminationQueueCount: propagation.parkedPendingTerminationQueueCount,
+                closedSessionCount: propagation.closedSessionIds.length,
+                pendingTerminationCount: propagation.terminationTargets.length,
+              },
+            });
+
+            return { updated, propagation };
+          },
+          { requireTransaction: true }
+        );
+        break;
+      } catch (err) {
+        if (isWriteConflictError(err) && txAttempt < 6) {
+          await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 35)));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const { updated, propagation } = txResult;
+
+    if (_testHooks && typeof _testHooks.afterCampaignTxBeforeTerminationFlush === 'function') {
+      await _testHooks.afterCampaignTxBeforeTerminationFlush({ updated, propagation });
+    }
+
+    let terminationResults = [];
+    if (propagation.terminationTargets.length > 0) {
+      terminationResults = await flushPendingProviderTerminations({
+        terminationTargets: propagation.terminationTargets,
+        ...(bridgeService ? { bridgeService } : {}),
+        now,
+        req,
+        actor,
+      });
+    }
+
+    const detail = await getCampaignById({ campaignId: updated._id, actor, req });
+    return {
+      ...detail,
+      propagation: {
+        action: targetStatus,
+        cancelledQueueCount: propagation.cancelledQueueCount,
+        releasedLeaseQueueCount: propagation.releasedLeaseQueueCount,
+        parkedPendingTerminationQueueCount: propagation.parkedPendingTerminationQueueCount,
+        pausedRetryScheduledQueueCount: propagation.pausedRetryScheduledQueueCount,
+        preservedPausedQueueCount: propagation.preservedPausedQueueCount,
+        closedSessionCount: propagation.closedSessionIds.length,
+        providerTerminationsAttempted: terminationResults.length,
+        providerTerminationsCompleted: terminationResults.filter((r) => r.status === 'completed')
+          .length,
+        providerTerminationsFailed: terminationResults.filter((r) => r.status === 'failed').length,
+      },
+    };
+  }
 
   const existing = await Campaign.findById(campaignId).lean();
   if (!existing) {
@@ -464,15 +610,10 @@ async function transitionCampaignLifecycle({
   };
   if (targetStatus === 'active' && existing.status === 'draft') {
     timestampUpdates.activatedAt = now;
-  } else if (targetStatus === 'paused') {
-    timestampUpdates.pausedAt = now;
   } else if (targetStatus === 'active' && existing.status === 'paused') {
     timestampUpdates.resumedAt = now;
   } else if (targetStatus === 'completed') {
     timestampUpdates.completedAt = now;
-  } else if (targetStatus === 'cancelled') {
-    timestampUpdates.cancelledAt = now;
-    if (reason) timestampUpdates.cancellationReason = reason;
   }
 
   // Atomic conditional update prevents concurrent lifecycle transition races
@@ -493,6 +634,17 @@ async function transitionCampaignLifecycle({
     );
   }
 
+  let unresolvedTerminationCount = 0;
+  if (targetStatus === 'active' && existing.status === 'paused') {
+    unresolvedTerminationCount = await CallSession.countDocuments({
+      campaignId: updated._id,
+      $or: [
+        { pendingProviderTermination: true },
+        { providerTerminationStatus: { $in: ['pending', 'failed'] } },
+      ],
+    });
+  }
+
   await recordAuditLog({
     req,
     actor,
@@ -507,11 +659,21 @@ async function transitionCampaignLifecycle({
       ...(targetStatus === 'active' && existing.status === 'draft'
         ? { confirmEmpty: Boolean(confirmEmpty) }
         : {}),
+      ...(targetStatus === 'active' && existing.status === 'paused'
+        ? { unresolvedTerminationCount }
+        : {}),
       ...(reason ? { hasReason: true } : {}),
     },
   });
 
-  return getCampaignById({ campaignId: updated._id, actor, req });
+  const detail = await getCampaignById({ campaignId: updated._id, actor, req });
+  if (targetStatus === 'active' && existing.status === 'paused') {
+    return {
+      ...detail,
+      unresolvedTerminationCount,
+    };
+  }
+  return detail;
 }
 
 function buildSafeLeadFilterFromInput(filters = {}) {

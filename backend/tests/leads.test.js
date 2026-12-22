@@ -16,6 +16,7 @@ process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.MAX_UPLOAD_SIZE_MB = '1';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const { env } = require('../src/config/env');
 const { createApp } = require('../src/app');
 const { hashPassword } = require('../src/utils/password');
@@ -90,7 +91,7 @@ async function buildXlsxBuffer(rows, sheetName = 'Leads') {
 
 test('Module 3 Lead Management Backend API Suite (wegrow_voice_ai_test)', async (t) => {
   await acquireTestDbLock();
-  await connectDB(process.env.MONGODB_TEST_URI);
+  const rsHandle = await startIsolatedMongod({ replicaSet: true, rsName: 'rsLeadsTest' });
   assert.equal(mongoose.connection.name, 'wegrow_voice_ai_test');
 
   const app = createApp({ enableLoginRateLimit: false });
@@ -103,8 +104,8 @@ test('Module 3 Lead Management Backend API Suite (wegrow_voice_ai_test)', async 
   t.after(async () => {
     try {
       await clearAllTestData();
-      await disconnectDB();
     } finally {
+      await rsHandle.stop();
       releaseTestDbLock();
     }
   });

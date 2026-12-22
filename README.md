@@ -27,9 +27,17 @@ WeGrow Voice AI uses a 3-tier service-separated architecture:
    ```bash
    npm run dev
    ```
-5. Run automated backend tests (isolated to `wegrow_voice_ai_test`):
+5. Run automated backend tests sequentially (isolated to `wegrow_voice_ai_test`; requires local replica-set MongoDB support for full Step 5C/6D & Module 7 suites):
    ```bash
    npm test
+   ```
+
+## Python AI Engine Commands (`ai-engine/`)
+
+1. Copy `ai-engine/.env.example` to `ai-engine/.env` (keep all nine master safety flags `false` and `TELEPHONY_PROVIDER=simulated`).
+2. Activate the virtual environment and run tests:
+   ```bash
+   .\.venv\Scripts\python.exe -m pytest -v
    ```
 
 ## Frontend Commands (`frontend/`)
@@ -61,5 +69,6 @@ WeGrow Voice AI uses a 3-tier service-separated architecture:
 
 ## Development Status
 
-- **Module 1 (Steps 1–6):** Backend Authentication, RBAC, Admin Seed, Audit Logs, and React Authentication/User Management/Audit Log UI implemented and tested.
-- **Next:** Awaiting owner review and approval before starting Module 2.
+- **Modules 1–6:** Backend Auth/RBAC, Admin Dashboard shell, Lead Excel/CSV Import & Opt-Out, Campaign Management, Knowledge Base & AI Agent Management, and Simulated AI Conversation + STT/TTS Speech Engine (`mock`-first, offline-safe) implemented and verified.
+- **Module 7 (Stages 1A–2D):** Simulation-only Telephony Adapters, HMAC Internal Bridge & Webhooks, Centralized Opt-Out Propagation, Async Queue Dispatch, Campaign Pause/Cancel Propagation, Claim-Fenced Recovery & Python Restart Reconciliation, Public Call History/Follow-Up/Cancel APIs, and E2E Integration Hardening implemented and verified (`all nine master safety flags = false`, `telephonyProvider = simulated`).
+- **Next:** Modules 8–9 (Call History/Follow-Up UI, Reports API/UI, and Live Dashboard Call Analytics Activation by Developer B) plus future live telephony/regulatory approvals.

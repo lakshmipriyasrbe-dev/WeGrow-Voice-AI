@@ -8,7 +8,12 @@ from app.schemas.common import (
     CallLanguage,
     ComplianceReadOnlyMetadata,
 )
-from app.schemas.telephony import CallLifecycleState, SimulatedFailureMode, TelephonyEvent
+from app.schemas.telephony import (
+    CallLifecycleState,
+    DispatchMode,
+    SimulatedFailureMode,
+    TelephonyEvent,
+)
 
 
 class InitializeSimulatedSessionRequest(BaseModel):
@@ -109,6 +114,8 @@ class InternalExecuteCallRequest(BaseModel):
     approvedKnowledge: list[ApprovedKnowledgeSnapshotItem] = Field(..., min_length=1)
     complianceMetadata: ComplianceReadOnlyMetadata
     executionMode: Literal["simulated"] = "simulated"
+    dispatchMode: DispatchMode = "sync_legacy"
+    callbackUrl: str | None = Field(default=None, max_length=500)
     simulationFailureMode: SimulatedFailureMode = "none"
     autoConnect: bool = True
     terminateAfterSimulatedGreeting: bool = True
@@ -127,6 +134,8 @@ class InternalExecutionResultResponse(BaseModel):
 
     idempotencyKey: str
     idempotentReplay: bool = False
+    existingCallReused: bool = False
+    callbackDelivered: bool | None = None
     correlationId: str
     callSessionId: str
     callQueueId: str
@@ -136,6 +145,10 @@ class InternalExecutionResultResponse(BaseModel):
     agentVersion: int
     language: CallLanguage
     mode: Literal["simulated"] = "simulated"
+    dispatchMode: DispatchMode = "sync_legacy"
+    engineProcessInstanceId: str = ""
+    engineStartedAt: datetime | None = None
+    sequenceNumber: int = Field(default=1, ge=1)
     isSimulated: Literal[True] = True
     placeholderConversation: Literal[True] = True
     liveCallingEnabled: Literal[False] = False

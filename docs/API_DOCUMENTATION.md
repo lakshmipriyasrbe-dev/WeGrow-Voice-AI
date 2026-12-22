@@ -139,6 +139,24 @@
   - Step 6E E2E suite: `Set-Location D:\WeGrow-Voice-AI\backend; node --test tests/e2e-speech-step6e.test.js`
   - Full sequential Node.js backend suite: `Set-Location D:\WeGrow-Voice-AI\backend; node --test --test-concurrency=1`
 
-## 4. Future Modules (Planned)
-- **Calls & Reports:** `/api/calls/*`, `/api/reports/*`
+### Module 7 – Simulation-Only Telephony Orchestration, Webhooks, History & Follow-Up APIs (`/api/calls`, `/api/internal`, `/internal/v1`, `/webhooks/telephony`)
+
+> **Safety Locks (All `false` / `simulated`):** `LIVE_CALLING_ENABLED=false`, `RECORDING_ENABLED=false`, `STT_ENABLED=false`, `TTS_ENABLED=false`, `LLM_ENABLED=false`, `OPENAI_ENABLED=false`, `SARVAM_ENABLED=false`, `DIRECT_DB_ACCESS_ENABLED=false`, `RUN_OPENAI_MANUAL_TEST=false`, `telephonyProvider="simulated"`. Dashboard `moduleAvailability.calls` and Campaign `callMetrics.available` remain `false` until Module 9.
+
+- **Queue & Control Plane Endpoints (`/api/calls` — `Admin` + `calls:dispatch` + CSRF):**
+  - `POST /api/calls/queue/enqueue` – Pre-dial Gate #1 compliance validation (granted consent, evidence, DNC check, active Agent/KB snapshots) and idempotent `CallQueue` insertion.
+  - `POST /api/calls/queue/dispatch-next` – Acquires replica-set queue lease (`exclude` unresolved terminations and paused/cancelled campaigns), runs Gate #2 compliance check, creates `CallSession`/`CallAttempt`, invokes Python `/internal/v1/calls/execute` (`dispatchMode="async_webhook"`, explicit `callbackUrl`), and reconciles state transactionally.
+  - `POST /api/calls/:callSessionId/cancel` – Manually cancels an active (`prepared`) `CallSession` inside a replica-set transaction, bumps `pendingTurnFenceToken`, clears `pendingTurnLeaseToken`, preserves `optOutDetected`/`requiresHumanHandover` precedence, closes open `CallAttempt`, cancels `CallQueue` without incrementing `logicalAttemptCycle` (preserving `pendingExecutionIdempotencyKey` until termination settles), and flushes post-commit `terminateSimulatedCall()` via Stage 2B-D claim-fenced recovery. Returns `409` if already terminal.
+  - `POST /api/calls/recover-stale` – Contract-aligned stale queue/session recovery (`{ campaignId?, limit?(1..200) }` -> `{ recoveredQueueCount, recoveredSessionCount, recoveredItems }`) reusing `recoverStaleQueueOperations()` and post-commit `flushPendingProviderTerminations()`.
+  - `POST /api/calls/recovery/run` – Stage 2B-D bounded recovery runner (`{ campaignId?, limit?(1..100), includeExhausted? }`) returning termination recovery summary counters (`503 TRANSACTIONS_UNSUPPORTED` on standalone MongoDB).
+- **Call History & Follow-Up Endpoints (`/api/calls`):**
+  - `GET /api/calls` (`calls:read`; Staff strictly scoped server-side to `campaign.assignedStaff`) – Paginated & validated `CallSessionSummary[]` list (`page`, `limit` `1..100`, `campaignId`, `leadId`, `agentId`, `status`, `telephonyState`, `followUpStatus`, `requiresHumanHandover`, `optOutDetected`, `dateFrom`, `dateTo`, bounded escaped `search` within authorized scope). Excludes raw phones, hashes, lease tokens, and claim tokens.
+  - `GET /api/calls/:callSessionId` (`calls:read`; Staff scoped to `campaign.assignedStaff`) – Returns `{ callSession, campaign, lead (MaskedLeadSummary), agent (AgentSummary), attempts, turnsCount }`.
+  - `PATCH /api/calls/:callSessionId/followup` (`followups:update` + CSRF; Staff scoped to `campaign.assignedStaff`) – Updates `CallSession` follow-up fields only (`followUpStatus: pending|scheduled|completed|not_required`, PII-scrubbed `followUpNotes`, `followUpUpdatedBy`, `followUpUpdatedAt`) without mutating `Lead.status`, `doNotCall`, or making closed calls AI-eligible.
+- **Internal Webhook & Python Simulated Endpoints:**
+  - `POST /api/internal/call-events` (HMAC-SHA256 + `InternalAuthNonce` replay guard; CSRF exempt) – Transactional webhook ingestion with canonical SHA-256 `payloadHash` conflict rejection (`409 WEBHOOK_PAYLOAD_CONFLICT`), post-abort `11000` idempotent replay, monotonic `sequenceNumber`, centralized lead opt-out propagation (`propagateLeadOptOutInTx`), and terminal webhook reconciliation for paused/cancelled sessions.
+  - Python `GET /internal/v1/calls/{provider_call_id}/status`, `GET /internal/v1/calls/by-session/{call_session_id}/status`, `POST /internal/v1/calls/{call_session_id}/terminate`, `POST /internal/v1/calls/{call_session_id}/callbacks/dispatch`, and `POST /webhooks/telephony/{provider}/events` (simulated adapter local; external vendor adapters remain disabled fail-closed stubs).
+
+## 4. Future Modules (Modules 8–9 & Post-Module-7)
+- **Module 8–9 Reports & Dashboard Activation (Developer B):** `/api/reports/overview`, `/api/reports/export`, `/calls` & `/reports` frontend UIs.
 - **PHP Website Integration (Optional future):** `POST /api/integrations/php-leads`

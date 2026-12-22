@@ -13,6 +13,7 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key-minimum-
 process.env.CSRF_SECRET = process.env.CSRF_SECRET || 'test-csrf-secret-key-minimum-32-chars';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const {
   ROLES,
   PERMISSIONS,
@@ -347,7 +348,7 @@ test('Step 2 safety locks & permissions strictly separate Admin dispatch from St
 
 test('Module 6 Step 2 integration & compliance suite on wegrow_voice_ai_test', async (t) => {
   await acquireTestDbLock();
-  await connectDB(process.env.MONGODB_TEST_URI);
+  const rsHandle = await startIsolatedMongod({ replicaSet: true, rsName: 'rsStep2Test' });
   assertTestDatabase(mongoose.connection.client.s.url || process.env.MONGODB_TEST_URI);
   assert.equal(mongoose.connection.name, 'wegrow_voice_ai_test');
 
@@ -359,7 +360,7 @@ test('Module 6 Step 2 integration & compliance suite on wegrow_voice_ai_test', a
     try {
       await cleanCallingTestData();
     } finally {
-      await disconnectDB();
+      await rsHandle.stop();
       releaseTestDbLock();
     }
   });
