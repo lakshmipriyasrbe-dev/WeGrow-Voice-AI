@@ -28,6 +28,8 @@ const PERMISSIONS = Object.freeze({
   CALLS_READ: 'calls:read',
   CALLS_DISPATCH: 'calls:dispatch',
   FOLLOWUPS_UPDATE: 'followups:update',
+  REPORTS_READ: 'reports:read',
+  REPORTS_EXPORT: 'reports:export',
 });
 
 const ALL_PERMISSIONS = Object.freeze(Object.values(PERMISSIONS));

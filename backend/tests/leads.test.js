@@ -16,6 +16,7 @@ process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.MAX_UPLOAD_SIZE_MB = '1';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const { env } = require('../src/config/env');
 const { createApp } = require('../src/app');
 const { hashPassword } = require('../src/utils/password');
@@ -27,6 +28,19 @@ const AuditLog = require('../src/models/AuditLog');
 const Lead = require('../src/models/Lead');
 const UploadedFile = require('../src/models/UploadedFile');
 const ImportPreview = require('../src/models/ImportPreview');
+const Campaign = require('../src/models/Campaign');
+const CampaignLead = require('../src/models/CampaignLead');
+const KnowledgeSeries = require('../src/models/KnowledgeSeries');
+const KnowledgeBase = require('../src/models/KnowledgeBase');
+const AiAgent = require('../src/models/AiAgent');
+const AiAgentVersion = require('../src/models/AiAgentVersion');
+const CallQueue = require('../src/models/CallQueue');
+const CallSession = require('../src/models/CallSession');
+const CallAttempt = require('../src/models/CallAttempt');
+const { LOCKED_COMPLIANCE_GUARDRAILS } = require('../src/utils/aiAgentConstants');
+const { computeAgentSnapshotHash } = require('../src/utils/operationFencing');
+const { enqueueCompliantCall } = require('../src/services/callingComplianceService');
+const { updateLead } = require('../src/services/leadService');
 
 const LOCK_FILE = path.join(os.tmpdir(), 'wegrow_voice_ai_test_db.lock');
 
@@ -69,6 +83,15 @@ async function clearAllTestData() {
     }
   }
   await Promise.all([
+    CallAttempt.deleteMany({}),
+    CallSession.deleteMany({}),
+    CallQueue.deleteMany({}),
+    CampaignLead.deleteMany({}),
+    Campaign.deleteMany({}),
+    AiAgentVersion.deleteMany({}),
+    AiAgent.deleteMany({}),
+    KnowledgeBase.deleteMany({}),
+    KnowledgeSeries.deleteMany({}),
     Lead.deleteMany({}),
     UploadedFile.deleteMany({}),
     ImportPreview.deleteMany({}),
@@ -90,7 +113,7 @@ async function buildXlsxBuffer(rows, sheetName = 'Leads') {
 
 test('Module 3 Lead Management Backend API Suite (wegrow_voice_ai_test)', async (t) => {
   await acquireTestDbLock();
-  await connectDB(process.env.MONGODB_TEST_URI);
+  const rsHandle = await startIsolatedMongod({ replicaSet: true, rsName: 'rsLeadsTest' });
   assert.equal(mongoose.connection.name, 'wegrow_voice_ai_test');
 
   const app = createApp({ enableLoginRateLimit: false });
@@ -103,8 +126,8 @@ test('Module 3 Lead Management Backend API Suite (wegrow_voice_ai_test)', async 
   t.after(async () => {
     try {
       await clearAllTestData();
-      await disconnectDB();
     } finally {
+      await rsHandle.stop();
       releaseTestDbLock();
     }
   });
@@ -806,5 +829,308 @@ test('Module 3 Lead Management Backend API Suite (wegrow_voice_ai_test)', async 
     assert.equal(optedOutLead.status, 'opted_out');
     assert.equal(optedOutLead.consentStatus, 'opted_out');
     assert.equal(await Lead.countDocuments({ normalizedMobile: '+919876540006' }), 1);
+  });
+
+  await t.test('H6 regression: PATCH /api/leads/:id opt-out propagates queue/session cancellation & termination flush', async () => {
+    const adminUser = await User.findOne({ email: adminEmail });
+    assert.ok(adminUser);
+    const now = new Date();
+
+    const series = await KnowledgeSeries.create({
+      slug: `fswd-h6-${Date.now()}`,
+      title: 'FSWD H6',
+      type: 'course',
+      category: 'Courses',
+      language: 'ta-en',
+      nextVersionNumber: 2,
+      latestApprovedVersion: 1,
+      allocationState: 'ready',
+      syncStatus: 'synced',
+      createdBy: adminUser._id,
+    });
+    const kb = await KnowledgeBase.create({
+      seriesId: series._id,
+      version: 1,
+      title: 'Full Stack Program H6',
+      type: 'course',
+      category: 'Courses',
+      language: 'ta-en',
+      summary: '6 months program',
+      content: 'Course duration is 6 months.',
+      status: 'approved',
+      syncStatus: 'synced',
+      approvedBy: adminUser._id,
+      approvedAt: now,
+      createdBy: adminUser._id,
+    });
+    const linkedKb = [
+      {
+        knowledgeBaseId: kb._id,
+        seriesId: series._id,
+        version: 1,
+        type: 'course',
+        language: 'ta-en',
+        title: kb.title,
+      },
+    ];
+    const agent = await AiAgent.create({
+      name: `Agent H6 ${Date.now()}`,
+      slug: `agent-h6-${Date.now()}`,
+      identity: 'WeGrow Admissions Assistant',
+      roleTitle: 'Admissions Counsellor AI',
+      personalityStyle: 'Helpful and warm',
+      welcomeGreeting: 'Vanakkam! Welcome to WeGrow Skill Campus.',
+      primaryLanguage: 'ta-en',
+      supportedLanguages: ['ta', 'en', 'ta-en'],
+      languageSwitchingMode: 'auto_detect',
+      instructions: {
+        roleAndResponsibilities: 'Answer from KB only.',
+        objectives: ['Counselling'],
+        introductionInstructions: 'Identify as AI.',
+        enquiryHandlingInstructions: 'Use approved knowledge.',
+        followUpQuestions: ['Preferred batch?'],
+        closingInstructions: 'Thank student.',
+        unclearOrUnrelatedInstructions: 'Escalate to human.',
+      },
+      escalationRules: {
+        escalateToHumanOnComplaints: true,
+        escalateOnComplexFeeDispute: true,
+        escalateOnOptOutRequest: true,
+        maxConsecutiveClarifications: 2,
+        escalationMessage: 'Human will contact you.',
+      },
+      linkedKnowledgeVersions: linkedKb,
+      status: 'active',
+      isOperational: true,
+      activeVersion: 1,
+      syncStatus: 'synced',
+      activatedAt: now,
+      complianceGuardrails: { ...LOCKED_COMPLIANCE_GUARDRAILS },
+      createdBy: adminUser._id,
+    });
+    const snapshotHash = computeAgentSnapshotHash({
+      agentId: agent._id,
+      version: 1,
+      status: agent.status,
+      name: agent.name,
+      identity: agent.identity,
+      roleTitle: agent.roleTitle,
+      personalityStyle: agent.personalityStyle,
+      welcomeGreeting: agent.welcomeGreeting,
+      primaryLanguage: agent.primaryLanguage,
+      supportedLanguages: agent.supportedLanguages,
+      languageSwitchingMode: agent.languageSwitchingMode,
+      instructions: agent.instructions,
+      escalationRules: agent.escalationRules,
+      complianceGuardrails: agent.complianceGuardrails,
+      linkedKnowledgeVersions: agent.linkedKnowledgeVersions,
+    });
+    await AiAgentVersion.create({
+      agentId: agent._id,
+      version: 1,
+      operationId: `op_h6_ver_${Date.now()}`,
+      fenceToken: 1,
+      commitState: 'committed',
+      snapshotHash,
+      configSnapshot: {
+        name: agent.name,
+        identity: agent.identity,
+        roleTitle: agent.roleTitle,
+        personalityStyle: agent.personalityStyle,
+        welcomeGreeting: agent.welcomeGreeting,
+        primaryLanguage: agent.primaryLanguage,
+        supportedLanguages: agent.supportedLanguages,
+        linkedKnowledgeVersions: linkedKb,
+      },
+      committedAt: now,
+      createdBy: adminUser._id,
+    });
+    const campaign = await Campaign.create({
+      name: `H6 OptOut Campaign ${Date.now()}`,
+      description: 'H6 test',
+      objective: 'Test lead patch opt-out',
+      language: 'ta-en',
+      status: 'active',
+      startDate: new Date(now.getTime() - 24 * 60 * 60 * 1000),
+      endDate: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+      callingWindow: {
+        startTime: '00:00',
+        endTime: '23:59',
+        timezone: 'Asia/Kolkata',
+        allowedDays: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+      },
+      createdBy: adminUser._id,
+    });
+
+    // Case 1: HTTP PATCH /api/leads/:id with status='opted_out' preserves Staff 403 and propagates Admin opt-out
+    const leadHttp = await Lead.create({
+      studentName: 'H6 HTTP Student',
+      rawMobile: '9876543901',
+      normalizedMobile: '+919876543901',
+      course: 'Full Stack Web Development',
+      qualification: 'B.Sc',
+      preferredLanguage: 'ta-en',
+      source: 'manual',
+      status: 'new',
+      doNotCall: false,
+      consentStatus: 'granted',
+      consentSource: 'web_enquiry_form',
+      consentEvidenceRef: 'H6-HTTP-1',
+      consentRecordedAt: now,
+      createdBy: adminUser._id,
+    });
+    await CampaignLead.create({
+      campaignId: campaign._id,
+      leadId: leadHttp._id,
+      selectionMode: 'individual',
+      eligibilityAtSelection: 'eligible',
+      addedBy: adminUser._id,
+    });
+    const enqHttp = await enqueueCompliantCall({
+      actor: adminUser,
+      now,
+      payload: {
+        campaignId: String(campaign._id),
+        leadId: String(leadHttp._id),
+        agentId: String(agent._id),
+        idempotencyKey: `enq_h6_http_${Date.now()}`,
+      },
+    });
+
+    const staffPatchDenied = await request(app)
+      .patch(`/api/leads/${leadHttp._id}`)
+      .set('Authorization', `Bearer ${staffToken}`)
+      .send({ status: 'opted_out' });
+    assert.equal(staffPatchDenied.status, 403);
+
+    const adminPatchRes = await request(app)
+      .patch(`/api/leads/${leadHttp._id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'opted_out', notes: 'Student asked to stop via PATCH' });
+    assert.equal(adminPatchRes.status, 200);
+    assert.equal(adminPatchRes.body.lead.status, 'opted_out');
+    assert.equal(adminPatchRes.body.lead.consentStatus, 'opted_out');
+    assert.equal(adminPatchRes.body.lead.doNotCall, true);
+
+    const qHttpAfter = await CallQueue.findById(enqHttp.queueItem._id).lean();
+    assert.equal(qHttpAfter.status, 'cancelled');
+
+    // Case 2: consentStatus='opted_out' on lead with active simulated_fastapi call cancels queue/session & flushes /terminate
+    const leadActive = await Lead.create({
+      studentName: 'H6 Active Student',
+      rawMobile: '9876543902',
+      normalizedMobile: '+919876543902',
+      course: 'Full Stack Web Development',
+      qualification: 'B.Sc',
+      preferredLanguage: 'ta-en',
+      source: 'manual',
+      status: 'new',
+      doNotCall: false,
+      consentStatus: 'granted',
+      consentSource: 'web_enquiry_form',
+      consentEvidenceRef: 'H6-ACT-2',
+      consentRecordedAt: now,
+      createdBy: adminUser._id,
+    });
+    const clActive = await CampaignLead.create({
+      campaignId: campaign._id,
+      leadId: leadActive._id,
+      selectionMode: 'individual',
+      eligibilityAtSelection: 'eligible',
+      addedBy: adminUser._id,
+    });
+    const enqActive = await enqueueCompliantCall({
+      actor: adminUser,
+      now,
+      payload: {
+        campaignId: String(campaign._id),
+        leadId: String(leadActive._id),
+        agentId: String(agent._id),
+        idempotencyKey: `enq_h6_act_${Date.now()}`,
+      },
+    });
+    await CallQueue.updateOne(
+      { _id: enqActive.queueItem._id },
+      { $set: { status: 'prepared', attemptCount: 1 } }
+    );
+    const activeSess = await CallSession.create({
+      callQueueId: enqActive.queueItem._id,
+      campaignId: campaign._id,
+      campaignLeadId: clActive._id,
+      leadId: leadActive._id,
+      agentId: agent._id,
+      agentVersionId: enqActive.queueItem.agentVersionId,
+      agentVersion: 1,
+      agentSnapshotHash: snapshotHash,
+      linkedKnowledgeVersions: enqActive.queueItem.linkedKnowledgeVersions,
+      consentSnapshot: enqActive.queueItem.consentSnapshot,
+      eligibilityDecision: enqActive.queueItem.eligibilityDecision,
+      dispatchIdempotencyKey: `disp_h6_${Date.now()}`,
+      operationId: `op_h6_${Date.now()}`,
+      fenceToken: 1,
+      attemptNumber: 1,
+      direction: 'outbound',
+      executionMode: 'simulated_fastapi',
+      isSimulated: true,
+      liveCallingEnabled: false,
+      telephonyProvider: 'simulated_local_adapter',
+      telephonyState: 'answered',
+      status: 'prepared',
+      providerCallId: `sim_h6_call_${Date.now()}`,
+      logicalIdempotencyKey: `exec:${enqActive.queueItem._id}:cycle:1`,
+      maskedMobile: '+91XXXXXX3902',
+      dialedMobileHash: 'a'.repeat(64),
+      dispatchedBy: adminUser._id,
+      createdBy: adminUser._id,
+    });
+    await CallAttempt.create({
+      callSessionId: activeSess._id,
+      callQueueId: enqActive.queueItem._id,
+      campaignId: campaign._id,
+      campaignLeadId: clActive._id,
+      leadId: leadActive._id,
+      agentId: agent._id,
+      agentVersionId: enqActive.queueItem.agentVersionId,
+      agentVersion: 1,
+      linkedKnowledgeVersions: enqActive.queueItem.linkedKnowledgeVersions,
+      consentSnapshot: enqActive.queueItem.consentSnapshot,
+      eligibilityDecision: enqActive.queueItem.eligibilityDecision,
+      attemptNumber: 1,
+      attemptIdempotencyKey: `att_h6_${Date.now()}`,
+      operationId: `op_h6_att_${Date.now()}`,
+      fenceToken: 1,
+      status: 'prepared',
+      adapterMode: 'simulated_fastapi',
+      providerCallId: activeSess.providerCallId,
+      providerName: 'simulated_local_adapter',
+      maskedMobile: '+91XXXXXX3902',
+      dialedMobileHash: 'a'.repeat(64),
+      createdBy: adminUser._id,
+    });
+
+    const termCalls = [];
+    const updatedConsent = await updateLead({
+      leadId: String(leadActive._id),
+      data: { consentStatus: 'opted_out' },
+      actor: adminUser,
+      bridgeService: {
+        async terminateSimulatedCall(callSessionId, payload) {
+          termCalls.push({ callSessionId, payload });
+          return { lifecycleState: 'cancelled' };
+        },
+      },
+    });
+    assert.equal(updatedConsent.status, 'opted_out');
+    assert.equal(updatedConsent.consentStatus, 'opted_out');
+    assert.equal(updatedConsent.doNotCall, true);
+    assert.equal(termCalls.length, 1);
+
+    const sessAfterOptOut = await CallSession.findById(activeSess._id).lean();
+    const qAfterOptOut = await CallQueue.findById(enqActive.queueItem._id).lean();
+    assert.equal(sessAfterOptOut.status, 'cancelled');
+    assert.equal(sessAfterOptOut.telephonyState, 'opted_out');
+    assert.equal(sessAfterOptOut.optOutDetected, true);
+    assert.equal(sessAfterOptOut.providerTerminationStatus, 'completed');
+    assert.equal(qAfterOptOut.status, 'cancelled');
   });
 });

@@ -22,6 +22,7 @@ const ACTIVE_QUEUE_STATUSES = Object.freeze([
   'leased',
   'dispatching',
   'retry_scheduled',
+  'prepared',
 ]);
 
 const callQueueSchema = new mongoose.Schema(
@@ -184,6 +185,12 @@ const callQueueSchema = new mongoose.Schema(
       maxlength: 300,
     },
     cancelledReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
+    terminalReason: {
       type: String,
       default: '',
       trim: true,

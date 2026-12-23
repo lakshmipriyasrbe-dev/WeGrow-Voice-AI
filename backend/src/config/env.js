@@ -28,6 +28,56 @@ function normalizeSameSite(value) {
   throw new Error(`Invalid COOKIE_SAME_SITE value: "${value}". Allowed: lax, strict, none.`);
 }
 
+function validateInternalCallEventsCallbackUrl(rawUrl, { required = false } = {}) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    if (required) {
+      throw new Error(
+        'INTERNAL_CALL_EVENTS_CALLBACK_URL must be explicitly configured for async webhook callbacks.'
+      );
+    }
+    return '';
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid INTERNAL_CALL_EVENTS_CALLBACK_URL: "${trimmed}". Must be a valid URL.`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `Invalid INTERNAL_CALL_EVENTS_CALLBACK_URL protocol "${parsed.protocol}". Allowed: http, https.`
+    );
+  }
+  if (NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+    throw new Error('INTERNAL_CALL_EVENTS_CALLBACK_URL must use https:// in production.');
+  }
+
+  return trimmed.replace(/\/+$/, '');
+}
+
+function normalizeTopologyMode(value) {
+  const normalized = String(value || 'multi_instance_unproven').trim().toLowerCase();
+  if (normalized === 'single_instance' || normalized === 'multi_instance_unproven') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid AI_ENGINE_TOPOLOGY_MODE value: "${value}". Allowed: single_instance, multi_instance_unproven.`
+  );
+}
+
+function validateTerminationClaimLeaseMs(claimLeaseMs, httpTimeoutMs) {
+  const minRequired = 2 * httpTimeoutMs + 5000;
+  if (!Number.isFinite(claimLeaseMs) || claimLeaseMs < minRequired) {
+    throw new Error(
+      `TERMINATION_CLAIM_LEASE_MS (${claimLeaseMs}) must be >= 2 * INTERNAL_SERVICE_TIMEOUT_MS + 5000 (${minRequired}ms).`
+    );
+  }
+  return claimLeaseMs;
+}
+
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const COOKIE_SAME_SITE = normalizeSameSite(process.env.COOKIE_SAME_SITE);
 const COOKIE_SECURE =
@@ -73,13 +123,85 @@ const env = {
     .trim()
     .replace(/\/+$/, ''),
   INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || '',
+  INTERNAL_SERVICE_PREVIOUS_SECRET: process.env.INTERNAL_SERVICE_PREVIOUS_SECRET || '',
   INTERNAL_SERVICE_TIMEOUT_MS: parsePositiveInt(process.env.INTERNAL_SERVICE_TIMEOUT_MS, 5000),
   INTERNAL_SPEECH_TURN_TIMEOUT_MS: parsePositiveInt(
     process.env.INTERNAL_SPEECH_TURN_TIMEOUT_MS,
     15000
   ),
   INTERNAL_AUTH_MAX_SKEW_SECONDS: parsePositiveInt(process.env.INTERNAL_AUTH_MAX_SKEW_SECONDS, 60),
+  INTERNAL_CALL_EVENTS_CALLBACK_URL: validateInternalCallEventsCallbackUrl(
+    process.env.INTERNAL_CALL_EVENTS_CALLBACK_URL,
+    { required: false }
+  ),
+
+  AI_ENGINE_TOPOLOGY_MODE: normalizeTopologyMode(process.env.AI_ENGINE_TOPOLOGY_MODE),
+  RECOVERY_SWEEPER_ENABLED:
+    NODE_ENV === 'test'
+      ? false
+      : parseBoolean(process.env.RECOVERY_SWEEPER_ENABLED, false),
+  RECOVERY_SWEEPER_INTERVAL_MS: parsePositiveInt(process.env.RECOVERY_SWEEPER_INTERVAL_MS, 30000),
+  RECOVERY_SWEEPER_BATCH_LIMIT: parsePositiveInt(process.env.RECOVERY_SWEEPER_BATCH_LIMIT, 25),
+  TERMINATION_CLAIM_LEASE_MS: validateTerminationClaimLeaseMs(
+    parsePositiveInt(process.env.TERMINATION_CLAIM_LEASE_MS, 30000),
+    parsePositiveInt(process.env.INTERNAL_SERVICE_TIMEOUT_MS, 5000)
+  ),
+  PROVIDER_TERMINATION_MAX_ATTEMPTS: parsePositiveInt(
+    process.env.PROVIDER_TERMINATION_MAX_ATTEMPTS,
+    5
+  ),
+  PROVIDER_TERMINATION_BASE_BACKOFF_MS: parsePositiveInt(
+    process.env.PROVIDER_TERMINATION_BASE_BACKOFF_MS,
+    5000
+  ),
+  PROVIDER_TERMINATION_MAX_BACKOFF_MS: parsePositiveInt(
+    process.env.PROVIDER_TERMINATION_MAX_BACKOFF_MS,
+    300000
+  ),
 };
+
+function getTerminationRecoveryConfig() {
+  const httpTimeoutMs = parsePositiveInt(
+    process.env.INTERNAL_SERVICE_TIMEOUT_MS,
+    env.INTERNAL_SERVICE_TIMEOUT_MS
+  );
+  const claimLeaseMs = validateTerminationClaimLeaseMs(
+    parsePositiveInt(process.env.TERMINATION_CLAIM_LEASE_MS, env.TERMINATION_CLAIM_LEASE_MS),
+    httpTimeoutMs
+  );
+  const topologyMode = normalizeTopologyMode(
+    process.env.AI_ENGINE_TOPOLOGY_MODE || env.AI_ENGINE_TOPOLOGY_MODE
+  );
+  return {
+    topologyMode,
+    httpTimeoutMs,
+    claimLeaseMs,
+    maxAttempts: parsePositiveInt(
+      process.env.PROVIDER_TERMINATION_MAX_ATTEMPTS,
+      env.PROVIDER_TERMINATION_MAX_ATTEMPTS
+    ),
+    baseBackoffMs: parsePositiveInt(
+      process.env.PROVIDER_TERMINATION_BASE_BACKOFF_MS,
+      env.PROVIDER_TERMINATION_BASE_BACKOFF_MS
+    ),
+    maxBackoffMs: parsePositiveInt(
+      process.env.PROVIDER_TERMINATION_MAX_BACKOFF_MS,
+      env.PROVIDER_TERMINATION_MAX_BACKOFF_MS
+    ),
+    sweeperBatchLimit: parsePositiveInt(
+      process.env.RECOVERY_SWEEPER_BATCH_LIMIT,
+      env.RECOVERY_SWEEPER_BATCH_LIMIT
+    ),
+  };
+}
+
+function getRequiredInternalCallEventsCallbackUrl(overrideUrl = undefined) {
+  const candidate =
+    overrideUrl !== undefined
+      ? overrideUrl
+      : process.env.INTERNAL_CALL_EVENTS_CALLBACK_URL || env.INTERNAL_CALL_EVENTS_CALLBACK_URL;
+  return validateInternalCallEventsCallbackUrl(candidate, { required: true });
+}
 
 function validateRequiredEnv() {
   if (!env.JWT_SECRET || env.JWT_SECRET.length < 16) {
@@ -88,6 +210,20 @@ function validateRequiredEnv() {
   if (!env.CSRF_SECRET || env.CSRF_SECRET.length < 16) {
     throw new Error('CSRF_SECRET must be set and at least 16 characters long.');
   }
+  if (process.env.INTERNAL_CALL_EVENTS_CALLBACK_URL) {
+    validateInternalCallEventsCallbackUrl(process.env.INTERNAL_CALL_EVENTS_CALLBACK_URL, {
+      required: true,
+    });
+  }
+  getTerminationRecoveryConfig();
 }
 
-module.exports = { env, validateRequiredEnv };
+module.exports = {
+  env,
+  validateRequiredEnv,
+  validateInternalCallEventsCallbackUrl,
+  getRequiredInternalCallEventsCallbackUrl,
+  getTerminationRecoveryConfig,
+  normalizeTopologyMode,
+  validateTerminationClaimLeaseMs,
+};

@@ -16,6 +16,10 @@ from app.schemas.execution import (
     InternalTerminateCallRequest,
 )
 from app.schemas.speech_bridge import InternalSpeechTurnRequest, InternalSpeechTurnResponse
+from app.schemas.telephony import (
+    DispatchStatusCallbackRequest,
+    ProviderCallStatusResponse,
+)
 from app.services.call_execution_service import CallExecutionService
 from app.speech.exceptions import SpeechError
 from app.speech.pipeline import SpeechConversationPipelineService
@@ -119,11 +123,14 @@ def _assert_simulated_speech_safety_locks(settings: Settings) -> None:
 @router.get("/health", summary="Authenticated HMAC internal health check")
 async def get_internal_health(request: Request) -> dict[str, object]:
     settings: Settings = request.app.state.settings
+    adapter = request.app.state.telephony_adapter
     return {
         "status": "ok",
         "service": settings.service_name,
         "mode": "simulated",
         "authenticated": True,
+        "engineProcessInstanceId": adapter.engine_process_instance_id,
+        "engineStartedAt": adapter.engine_started_at.isoformat(),
         "correlationId": getattr(request.state, "correlation_id", "") or None,
         "featureFlags": settings.feature_flags_summary(),
     }
@@ -144,6 +151,51 @@ async def execute_internal_call(
         response.headers["X-Correlation-Id"] = payload.correlationId
     service = _get_execution_service(request)
     return await service.execute_internal_call(payload)
+
+
+@router.get(
+    "/calls/by-session/{call_session_id}/status",
+    response_model=ProviderCallStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Lookup simulated call status by Node callSessionId (restart & uncertain dispatch reconciliation)",
+)
+async def get_internal_call_status_by_session(
+    call_session_id: str,
+    request: Request,
+) -> ProviderCallStatusResponse:
+    service = _get_execution_service(request)
+    return await service.fetch_call_status_by_session(call_session_id)
+
+
+@router.get(
+    "/calls/{provider_call_id}/status",
+    response_model=ProviderCallStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Lookup simulated call status by providerCallId",
+)
+async def get_internal_call_status(
+    provider_call_id: str,
+    request: Request,
+) -> ProviderCallStatusResponse:
+    service = _get_execution_service(request)
+    return await service.fetch_call_status(provider_call_id)
+
+
+@router.post(
+    "/calls/{call_session_id}/callback",
+    status_code=status.HTTP_200_OK,
+    summary="Deliver an authenticated normalized status callback for a call session to Node.js",
+)
+async def dispatch_internal_call_callback(
+    call_session_id: str,
+    payload: DispatchStatusCallbackRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, object]:
+    if payload.correlationId:
+        response.headers["X-Correlation-Id"] = payload.correlationId
+    service = _get_execution_service(request)
+    return await service.dispatch_status_callback(call_session_id, payload)
 
 
 @router.post(

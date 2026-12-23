@@ -14,6 +14,7 @@ process.env.BCRYPT_SALT_ROUNDS = '4';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 
 const { connectDB, disconnectDB, assertTestDatabase } = require('../src/config/db');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const { createApp } = require('../src/app');
 const { hashPassword } = require('../src/utils/password');
 const { getDefaultPermissionsForRole, ROLES, PERMISSIONS } = require('../src/config/permissions');
@@ -77,8 +78,9 @@ async function clearAllTestCollections() {
 
 test('Module 4 Campaign Management Backend API Suite (wegrow_voice_ai_test)', async (t) => {
   await acquireTestDbLock();
+  let rsHandle;
   try {
-    await connectDB(process.env.MONGODB_TEST_URI);
+    rsHandle = await startIsolatedMongod({ replicaSet: true, rsName: 'rsCampaignsTest' });
   } catch (err) {
     releaseTestDbLock();
     throw err;
@@ -112,8 +114,8 @@ test('Module 4 Campaign Management Backend API Suite (wegrow_voice_ai_test)', as
   t.after(async () => {
     try {
       await clearAllTestCollections();
-      await disconnectDB();
     } finally {
+      await rsHandle.stop();
       releaseTestDbLock();
     }
   });

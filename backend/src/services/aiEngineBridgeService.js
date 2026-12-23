@@ -2,7 +2,8 @@ const crypto = require('crypto');
 const { z } = require('zod');
 const { env } = require('../config/env');
 const { signInternalRequest } = require('../utils/internalServiceAuth');
-const { redactPiiFromText, safeCallingLogger } = require('../utils/callingPrivacy');
+const { redactPiiFromText, sanitizeCallingLogDetails, safeCallingLogger } = require('../utils/callingPrivacy');
+const CallSession = require('../models/CallSession');
 const { CallingError, CALLING_COMPLIANCE_ERRORS } = require('../utils/callingCompliance');
 const {
   MAX_AUDIO_BASE64_LENGTH,
@@ -15,7 +16,14 @@ const HEALTH_PATH = '/internal/v1/health';
 const getTurnPath = (callSessionId) => `/internal/v1/calls/${encodeURIComponent(callSessionId)}/turns`;
 const getSpeechTurnPath = (callSessionId) =>
   `/internal/v1/calls/${encodeURIComponent(callSessionId)}/speech-turns`;
+const getTerminatePath = (callSessionId) =>
+  `/internal/v1/calls/${encodeURIComponent(callSessionId)}/terminate`;
+const getStatusPath = (providerCallId) =>
+  `/internal/v1/calls/${encodeURIComponent(providerCallId)}/status`;
+const getStatusBySessionPath = (callSessionId) =>
+  `/internal/v1/calls/by-session/${encodeURIComponent(callSessionId)}/status`;
 const DEFAULT_MAX_INTERNAL_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+const BRIDGE_LIFECYCLE_STATES = [...CallSession.TELEPHONY_STATES, 'terminated'];
 
 const telephonyEventSchema = z.object({
   eventId: z.string(),
@@ -57,6 +65,12 @@ const internalExecutionResultSchema = z.object({
   agentVersion: z.number().int().min(1),
   language: z.enum(['ta', 'en', 'ta-en']),
   mode: z.literal('simulated'),
+  dispatchMode: z.enum(['sync_legacy', 'async_webhook']).optional(),
+  engineProcessInstanceId: z.string().optional(),
+  engineStartedAt: z.string().nullable().optional(),
+  sequenceNumber: z.number().int().min(1).optional(),
+  existingCallReused: z.boolean().optional(),
+  callbackDelivered: z.boolean().nullable().optional(),
   isSimulated: z.literal(true),
   placeholderConversation: z.literal(true),
   liveCallingEnabled: z.literal(false),
@@ -65,15 +79,7 @@ const internalExecutionResultSchema = z.object({
   sttUsed: z.literal(false),
   ttsUsed: z.literal(false),
   providerCallId: z.string(),
-  lifecycleState: z.enum([
-    'initiated',
-    'ringing',
-    'answered',
-    'in_progress',
-    'completed',
-    'failed',
-    'terminated',
-  ]),
+  lifecycleState: z.enum(BRIDGE_LIFECYCLE_STATES),
   maskedMobile: z.string(),
   approvedKnowledgeCount: z.number().int().min(1),
   telephonyEvents: z.array(telephonyEventSchema),
@@ -84,11 +90,30 @@ const internalExecutionResultSchema = z.object({
   endedAt: z.string().nullable().optional(),
 });
 
+const internalCallStatusResultSchema = z.object({
+  providerName: z.string(),
+  providerCallId: z.string(),
+  callSessionId: z.string(),
+  engineProcessInstanceId: z.string(),
+  engineStartedAt: z.string(),
+  mode: z.literal('simulated'),
+  lifecycleState: z.enum(BRIDGE_LIFECYCLE_STATES),
+  lastSequenceNumber: z.number().int().min(1),
+  failureCode: z.string().nullable().optional(),
+  failureReason: z.string().nullable().optional(),
+  durationSeconds: z.number().int().min(0).nullable().optional(),
+  hangupCause: z.string().nullable().optional(),
+  startedAt: z.string(),
+  endedAt: z.string().nullable().optional(),
+});
+
 const internalHealthResultSchema = z.object({
   status: z.literal('ok'),
   service: z.string(),
   mode: z.literal('simulated'),
   authenticated: z.literal(true),
+  engineProcessInstanceId: z.string().optional(),
+  engineStartedAt: z.string().nullable().optional(),
   correlationId: z.string().nullable().optional(),
   featureFlags: z.record(z.any()),
 });
@@ -264,6 +289,8 @@ function buildInternalExecutionPayload({
   simulationFailureMode = 'none',
   autoConnect = true,
   terminateAfterSimulatedGreeting = true,
+  dispatchMode = 'sync_legacy',
+  callbackUrl = null,
 }) {
   const agent = gate.agent;
   const campaign = gate.campaign;
@@ -319,6 +346,8 @@ function buildInternalExecutionPayload({
       maskedMobile: gate.maskedMobile,
     },
     executionMode: 'simulated',
+    dispatchMode: dispatchMode === 'async_webhook' ? 'async_webhook' : 'sync_legacy',
+    ...(callbackUrl ? { callbackUrl: String(callbackUrl).trim() } : {}),
     simulationFailureMode,
     autoConnect,
     terminateAfterSimulatedGreeting,
@@ -673,6 +702,7 @@ function createAiEngineBridge({
       throw new CallingError(safeMsg, {
         statusCode: res.status,
         code: upstreamCode,
+        details: upstreamError.details ? sanitizeCallingLogDetails(upstreamError.details) : null,
       });
     }
 
@@ -715,6 +745,54 @@ function createAiEngineBridge({
         payload,
         correlationId,
         responseSchema: internalExecutionResultSchema,
+        overrideSecret: options.overrideSecret,
+        overrideTimestamp: options.overrideTimestamp,
+        overrideNonce: options.overrideNonce,
+      });
+    },
+
+    async terminateSimulatedCall(callSessionId, payload = {}, options = {}) {
+      const correlationId =
+        options.correlationId || payload.correlationId || `corr_${crypto.randomUUID()}`;
+      const body = {
+        correlationId,
+        reason: payload.reason || 'cancelled',
+        failureMode: payload.failureMode || 'none',
+      };
+      return signedRequest({
+        method: 'POST',
+        path: getTerminatePath(callSessionId),
+        payload: body,
+        correlationId,
+        responseSchema: internalExecutionResultSchema,
+        overrideSecret: options.overrideSecret,
+        overrideTimestamp: options.overrideTimestamp,
+        overrideNonce: options.overrideNonce,
+      });
+    },
+
+    async fetchCallStatus(providerCallId, options = {}) {
+      const correlationId = options.correlationId || `corr_${crypto.randomUUID()}`;
+      return signedRequest({
+        method: 'GET',
+        path: getStatusPath(providerCallId),
+        payload: null,
+        correlationId,
+        responseSchema: internalCallStatusResultSchema,
+        overrideSecret: options.overrideSecret,
+        overrideTimestamp: options.overrideTimestamp,
+        overrideNonce: options.overrideNonce,
+      });
+    },
+
+    async fetchCallStatusBySession(callSessionId, options = {}) {
+      const correlationId = options.correlationId || `corr_${crypto.randomUUID()}`;
+      return signedRequest({
+        method: 'GET',
+        path: getStatusBySessionPath(callSessionId),
+        payload: null,
+        correlationId,
+        responseSchema: internalCallStatusResultSchema,
         overrideSecret: options.overrideSecret,
         overrideTimestamp: options.overrideTimestamp,
         overrideNonce: options.overrideNonce,
@@ -808,8 +886,12 @@ module.exports = {
   HEALTH_PATH,
   getTurnPath,
   getSpeechTurnPath,
+  getTerminatePath,
+  getStatusPath,
+  getStatusBySessionPath,
   DEFAULT_MAX_INTERNAL_RESPONSE_BYTES,
   internalExecutionResultSchema,
+  internalCallStatusResultSchema,
   internalHealthResultSchema,
   internalConversationTurnResultSchema,
   internalSpeechTurnResultSchema,

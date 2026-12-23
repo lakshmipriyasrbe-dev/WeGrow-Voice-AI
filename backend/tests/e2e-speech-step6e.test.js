@@ -537,6 +537,49 @@ async function prepareOpenSimulatedSession({ admin, campaign, lead, agent }) {
   return dispatchRes.callSession;
 }
 
+async function prepareStandalonePreparedSession({ admin, campaign, lead, agent }) {
+  const istNow = new Date('2026-06-15T06:00:00.000Z');
+  const enq = await enqueueCompliantCall({
+    actor: admin,
+    payload: {
+      campaignId: String(campaign._id),
+      leadId: String(lead._id),
+      agentId: String(agent._id),
+      idempotencyKey: `idem_enq_6e_sa_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+    },
+    now: istNow,
+  });
+  const q = enq.queueItem;
+  const sess = await CallSession.create({
+    callQueueId: q._id,
+    campaignId: q.campaignId,
+    campaignLeadId: q.campaignLeadId,
+    leadId: q.leadId,
+    agentId: q.agentId,
+    agentVersionId: q.agentVersionId,
+    agentVersion: q.agentVersion,
+    agentSnapshotHash: q.agentSnapshotHash,
+    linkedKnowledgeVersions: q.linkedKnowledgeVersions,
+    consentSnapshot: q.consentSnapshot,
+    eligibilityDecision: q.eligibilityDecision,
+    dispatchIdempotencyKey: `idem_disp_6e_sa_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+    operationId: `op_6e_sa_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+    fenceToken: 1,
+    attemptNumber: 1,
+    direction: 'outbound',
+    executionMode: 'compliance_dry_run',
+    isSimulated: true,
+    telephonyState: 'not_applicable',
+    maskedMobile: q.maskedMobile,
+    dialedMobileHash: q.mobileHash,
+    dispatchedBy: admin._id,
+    status: 'prepared',
+    outcome: 'prepared_dry_run',
+  });
+  await CallQueue.updateOne({ _id: q._id }, { $set: { status: 'prepared', activeSessionId: sess._id } });
+  return sess;
+}
+
 test('Step 6E E2E-1: Multi-Turn Tamil/English/Tanglish Grounded Speech Turns, History Ordering & RBAC', async () => {
   await connectSharedReplicaSetDb();
   const fixture = await seedE2EFixture();
@@ -1285,7 +1328,7 @@ test('Step 6E E2E-4: Tx2B Partial-Failure Recovery Without Re-Calling Python & S
     await connectDB(standalone.uri);
     await resetDb();
     const standaloneFixture = await seedE2EFixture({ leadMobile: '+919876506655' });
-    const standaloneSession = await prepareOpenSimulatedSession(standaloneFixture);
+    const standaloneSession = await prepareStandalonePreparedSession(standaloneFixture);
     const app = createApp({ enableLoginRateLimit: false });
     const adminToken = signAuthToken({
       userId: standaloneFixture.admin._id,

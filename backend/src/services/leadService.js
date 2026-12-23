@@ -1,6 +1,12 @@
 const Lead = require('../models/Lead');
 const { normalizeIndianMobile } = require('../utils/phone');
 const { recordAuditLog } = require('./auditService');
+const { isWriteConflictError, runInMongoTransaction } = require('../utils/mongoTransaction');
+const { redactPiiFromText } = require('../utils/callingPrivacy');
+const {
+  propagateLeadOptOutInTx,
+  flushPendingProviderTerminations,
+} = require('./callingComplianceService');
 
 function parseOptionalDateValue(rawDate) {
   if (rawDate === undefined || rawDate === null || rawDate === '') return null;
@@ -145,7 +151,169 @@ async function createLead({ data, actor, req }) {
   return created.toJSON();
 }
 
-async function updateLead({ leadId, data, actor, req }) {
+async function updateLead({ leadId, data, actor, req, now = null, bridgeService }) {
+  const hasExplicitNow = now instanceof Date;
+  const txNow = hasExplicitNow ? now : new Date();
+  const isTransitioningToOptOut =
+    data.status === 'opted_out' || data.consentStatus === 'opted_out';
+
+  const applyLeadPatchFields = async ({ leadDoc, session = null }) => {
+    const isCurrentlyOptedOut =
+      leadDoc.doNotCall ||
+      leadDoc.status === 'opted_out' ||
+      leadDoc.consentStatus === 'opted_out';
+    if (isCurrentlyOptedOut && data.status && data.status !== 'opted_out') {
+      const err = new Error('Opted-out leads are protected from reactivation.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (
+      isCurrentlyOptedOut &&
+      data.consentStatus &&
+      data.consentStatus !== 'opted_out'
+    ) {
+      const err = new Error(
+        'Opted-out leads cannot have consent changed back without formal opt-in.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (data.mobileNumber !== undefined) {
+      const phoneResult = normalizeIndianMobile(data.mobileNumber);
+      if (!phoneResult.valid) {
+        const err = new Error(phoneResult.error);
+        err.statusCode = 400;
+        throw err;
+      }
+      if (phoneResult.normalized !== leadDoc.normalizedMobile) {
+        const dupQuery = Lead.findOne({
+          _id: { $ne: leadDoc._id },
+          normalizedMobile: phoneResult.normalized,
+        });
+        if (session) dupQuery.session(session);
+        const duplicate = await dupQuery;
+        if (duplicate) {
+          const err = new Error('Another lead already uses this mobile number.');
+          err.statusCode = 409;
+          throw err;
+        }
+        leadDoc.rawMobile = phoneResult.raw;
+        leadDoc.normalizedMobile = phoneResult.normalized;
+      }
+    }
+
+    if (data.studentName !== undefined) leadDoc.studentName = data.studentName;
+    if (data.course !== undefined) leadDoc.course = data.course;
+    if (data.qualification !== undefined) leadDoc.qualification = data.qualification;
+    if (data.preferredLanguage !== undefined) {
+      leadDoc.preferredLanguage = data.preferredLanguage;
+    }
+    if (data.enquiryDate !== undefined) {
+      leadDoc.enquiryDate = parseOptionalDateValue(data.enquiryDate);
+    }
+    if (data.status !== undefined) leadDoc.status = data.status;
+    if (data.consentStatus !== undefined) leadDoc.consentStatus = data.consentStatus;
+    if (data.consentSource !== undefined) leadDoc.consentSource = data.consentSource;
+    if (data.consentRecordedAt !== undefined) {
+      leadDoc.consentRecordedAt = parseOptionalDateValue(data.consentRecordedAt);
+    }
+    if (data.consentEvidenceRef !== undefined) {
+      leadDoc.consentEvidenceRef = data.consentEvidenceRef;
+    }
+
+    if (
+      leadDoc.consentStatus === 'granted' &&
+      (!String(leadDoc.consentSource || '').trim() ||
+        !String(leadDoc.consentEvidenceRef || '').trim())
+    ) {
+      const err = new Error(
+        'consentSource and consentEvidenceRef are required when setting consentStatus to "granted".'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    if (data.notes !== undefined) leadDoc.notes = data.notes;
+    leadDoc.updatedBy = actor._id;
+    await leadDoc.save(session ? { session } : {});
+    return leadDoc;
+  };
+
+  if (isTransitioningToOptOut) {
+    const maxWriteConflictAttempts = 6;
+    let txResult = null;
+    for (let txAttempt = 1; txAttempt <= maxWriteConflictAttempts; txAttempt += 1) {
+      try {
+        txResult = await runInMongoTransaction(
+          async (session) => {
+            const lead = await Lead.findById(leadId).session(session);
+            if (!lead) {
+              const err = new Error('Lead not found.');
+              err.statusCode = 404;
+              throw err;
+            }
+            const savedLead = await applyLeadPatchFields({ leadDoc: lead, session });
+            const propagation = await propagateLeadOptOutInTx({
+              leadId: savedLead._id,
+              reason:
+                redactPiiFromText(data.notes || savedLead.optOutReason || 'Opted out via lead update')
+                  .trim()
+                  .slice(0, 300) || 'Opted out via lead update',
+              source: 'lead_patch_opt_out',
+              actor,
+              req,
+              now: txNow,
+              session,
+              skipLeadUpdate: true,
+            });
+
+            await recordAuditLog({
+              req,
+              actor,
+              action: 'LEAD_UPDATED',
+              resourceType: 'lead',
+              resourceId: savedLead._id,
+              status: 'success',
+              details: {
+                updatedFields: Object.keys(data),
+                cancelledQueueCount: propagation.cancelledQueueCount,
+                cancelledSessionCount: propagation.cancelledSessionIds.length,
+              },
+              session,
+            });
+
+            return {
+              leadJson: savedLead.toJSON(),
+              terminationTargets: propagation.terminationTargets,
+            };
+          },
+          { requireTransaction: true }
+        );
+        break;
+      } catch (err) {
+        if (isWriteConflictError(err) && txAttempt < maxWriteConflictAttempts) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 15 + Math.floor(Math.random() * 35))
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (txResult?.terminationTargets?.length > 0) {
+      await flushPendingProviderTerminations({
+        terminationTargets: txResult.terminationTargets,
+        ...(bridgeService ? { bridgeService } : {}),
+        ...(hasExplicitNow ? { now: txNow } : {}),
+        req,
+        actor,
+      });
+    }
+
+    return txResult.leadJson;
+  }
+
   const lead = await Lead.findById(leadId);
   if (!lead) {
     const err = new Error('Lead not found.');
@@ -153,68 +321,7 @@ async function updateLead({ leadId, data, actor, req }) {
     throw err;
   }
 
-  const isCurrentlyOptedOut =
-    lead.doNotCall || lead.status === 'opted_out' || lead.consentStatus === 'opted_out';
-  if (isCurrentlyOptedOut && (data.status && data.status !== 'opted_out')) {
-    const err = new Error('Opted-out leads are protected from reactivation.');
-    err.statusCode = 400;
-    throw err;
-  }
-  if (isCurrentlyOptedOut && data.consentStatus && data.consentStatus !== 'opted_out') {
-    const err = new Error('Opted-out leads cannot have consent changed back without formal opt-in.');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  if (data.mobileNumber !== undefined) {
-    const phoneResult = normalizeIndianMobile(data.mobileNumber);
-    if (!phoneResult.valid) {
-      const err = new Error(phoneResult.error);
-      err.statusCode = 400;
-      throw err;
-    }
-    if (phoneResult.normalized !== lead.normalizedMobile) {
-      const duplicate = await Lead.findOne({
-        _id: { $ne: lead._id },
-        normalizedMobile: phoneResult.normalized,
-      });
-      if (duplicate) {
-        const err = new Error('Another lead already uses this mobile number.');
-        err.statusCode = 409;
-        throw err;
-      }
-      lead.rawMobile = phoneResult.raw;
-      lead.normalizedMobile = phoneResult.normalized;
-    }
-  }
-
-  if (data.studentName !== undefined) lead.studentName = data.studentName;
-  if (data.course !== undefined) lead.course = data.course;
-  if (data.qualification !== undefined) lead.qualification = data.qualification;
-  if (data.preferredLanguage !== undefined) lead.preferredLanguage = data.preferredLanguage;
-  if (data.enquiryDate !== undefined) lead.enquiryDate = parseOptionalDateValue(data.enquiryDate);
-  if (data.status !== undefined) lead.status = data.status;
-  if (data.consentStatus !== undefined) lead.consentStatus = data.consentStatus;
-  if (data.consentSource !== undefined) lead.consentSource = data.consentSource;
-  if (data.consentRecordedAt !== undefined) {
-    lead.consentRecordedAt = parseOptionalDateValue(data.consentRecordedAt);
-  }
-  if (data.consentEvidenceRef !== undefined) lead.consentEvidenceRef = data.consentEvidenceRef;
-
-  if (
-    lead.consentStatus === 'granted' &&
-    (!String(lead.consentSource || '').trim() || !String(lead.consentEvidenceRef || '').trim())
-  ) {
-    const err = new Error(
-      'consentSource and consentEvidenceRef are required when setting consentStatus to "granted".'
-    );
-    err.statusCode = 400;
-    throw err;
-  }
-  if (data.notes !== undefined) lead.notes = data.notes;
-  lead.updatedBy = actor._id;
-
-  await lead.save();
+  await applyLeadPatchFields({ leadDoc: lead });
 
   await recordAuditLog({
     req,
@@ -231,38 +338,86 @@ async function updateLead({ leadId, data, actor, req }) {
   return lead.toJSON();
 }
 
-async function markLeadOptOut({ leadId, reason = '', actor, req }) {
-  const lead = await Lead.findById(leadId);
-  if (!lead) {
-    const err = new Error('Lead not found.');
-    err.statusCode = 404;
-    throw err;
+async function markLeadOptOut({
+  leadId,
+  reason = '',
+  actor,
+  req,
+  now = null,
+  bridgeService,
+  _testHooks = null,
+}) {
+  const hasExplicitNow = now instanceof Date;
+  const txNow = hasExplicitNow ? now : new Date();
+  const maxWriteConflictAttempts = 6;
+  let txResult = null;
+
+  for (let txAttempt = 1; txAttempt <= maxWriteConflictAttempts; txAttempt += 1) {
+    try {
+      txResult = await runInMongoTransaction(
+        async (session) => {
+          const propagation = await propagateLeadOptOutInTx({
+            leadId,
+            reason,
+            source: 'lead_opt_out',
+            actor,
+            req,
+            now: txNow,
+            session,
+            _testHooks,
+          });
+
+          if (_testHooks && typeof _testHooks.beforeCommitAudit === 'function') {
+            await _testHooks.beforeCommitAudit({ propagation, session });
+          }
+
+          await recordAuditLog({
+            req,
+            actor,
+            action: 'LEAD_OPT_OUT',
+            resourceType: 'lead',
+            resourceId: propagation.lead._id,
+            status: 'success',
+            details: {
+              reason: propagation.alreadyOptedOut
+                ? 'already_opted_out_reconfirmed'
+                : redactPiiFromText(propagation.lead.optOutReason || 'marked_do_not_call').slice(0, 300),
+              cancelledQueueCount: propagation.cancelledQueueCount,
+              cancelledSessionCount: propagation.cancelledSessionIds.length,
+            },
+            session,
+          });
+
+          return {
+            leadJson: propagation.lead.toJSON(),
+            terminationTargets: propagation.terminationTargets,
+          };
+        },
+        { requireTransaction: true }
+      );
+      break;
+    } catch (err) {
+      if (isWriteConflictError(err) && txAttempt < maxWriteConflictAttempts) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 15 + Math.floor(Math.random() * 35))
+        );
+        continue;
+      }
+      throw err;
+    }
   }
 
-  lead.doNotCall = true;
-  lead.status = 'opted_out';
-  lead.consentStatus = 'opted_out';
-  lead.optedOutAt = lead.optedOutAt || new Date();
-  if (reason) {
-    lead.optOutReason = reason;
+  if (txResult && txResult.terminationTargets && txResult.terminationTargets.length > 0) {
+    await flushPendingProviderTerminations({
+      terminationTargets: txResult.terminationTargets,
+      ...(bridgeService ? { bridgeService } : {}),
+      ...(hasExplicitNow ? { now: txNow } : {}),
+      req,
+      actor,
+    });
   }
-  lead.updatedBy = actor._id;
 
-  await lead.save();
-
-  await recordAuditLog({
-    req,
-    actor,
-    action: 'LEAD_OPT_OUT',
-    resourceType: 'lead',
-    resourceId: lead._id,
-    status: 'success',
-    details: {
-      reason: lead.optOutReason || 'marked_do_not_call',
-    },
-  });
-
-  return lead.toJSON();
+  return txResult.leadJson;
 }
 
 module.exports = {

@@ -27,7 +27,8 @@ const {
 } = require('../utils/callingCompliance');
 const {
   assertCanDispatchCalls,
-  cancelQueuedCallsForLeadOptOut,
+  propagateLeadOptOutInTx,
+  flushPendingProviderTerminations,
 } = require('./callingComplianceService');
 const {
   aiEngineBridgeService,
@@ -92,13 +93,20 @@ function mapDetectedLanguageToConversation(detectedLanguage, fallbackLang = 'ta-
   return fallbackLang;
 }
 
+const AI_ELIGIBLE_TELEPHONY_STATES = ['not_applicable', 'answered', 'in_progress'];
+
 function isCallSessionPermanentlyIneligible(callSession) {
   if (!callSession) return true;
   return (
     callSession.status !== 'prepared' ||
     callSession.optOutDetected === true ||
     callSession.conversationStage === 'opted_out' ||
-    callSession.requiresHumanHandover === true
+    callSession.telephonyState === 'opted_out' ||
+    callSession.requiresHumanHandover === true ||
+    callSession.telephonyState === 'handover' ||
+    (callSession.telephonyState &&
+      callSession.telephonyState !== 'not_applicable' &&
+      !['answered', 'in_progress'].includes(callSession.telephonyState))
   );
 }
 
@@ -157,6 +165,42 @@ function buildHandoverRejectionError(callSession) {
   );
 }
 
+function assertSessionSpeechStateEligible(callSession) {
+  if (
+    callSession.optOutDetected === true ||
+    callSession.conversationStage === 'opted_out' ||
+    callSession.telephonyState === 'opted_out'
+  ) {
+    throw new CallingError('Conversation session is already opted out and closed.', {
+      statusCode: 409,
+      code: CALLING_COMPLIANCE_ERRORS.SESSION_OPTED_OUT,
+    });
+  }
+
+  if (
+    callSession.requiresHumanHandover === true ||
+    callSession.conversationStage === 'handover' ||
+    callSession.telephonyState === 'handover'
+  ) {
+    throw buildHandoverRejectionError(callSession);
+  }
+
+  if (
+    callSession.status !== 'prepared' ||
+    (callSession.telephonyState &&
+      callSession.telephonyState !== 'not_applicable' &&
+      !['answered', 'in_progress'].includes(callSession.telephonyState))
+  ) {
+    throw new CallingError(
+      `CallSession in status "${callSession.status}" (telephonyState "${callSession.telephonyState || 'not_applicable'}") is not eligible for speech turns.`,
+      {
+        statusCode: 409,
+        code: CALLING_COMPLIANCE_ERRORS.SESSION_NOT_ELIGIBLE,
+      }
+    );
+  }
+}
+
 function assertSessionActiveEligibility({
   callSession,
   lead,
@@ -164,26 +208,7 @@ function assertSessionActiveEligibility({
   agent,
   agentVersionDoc,
 }) {
-  if (callSession.requiresHumanHandover === true) {
-    throw buildHandoverRejectionError(callSession);
-  }
-
-  if (callSession.optOutDetected === true || callSession.conversationStage === 'opted_out') {
-    throw new CallingError('Conversation session is already opted out and closed.', {
-      statusCode: 409,
-      code: CALLING_COMPLIANCE_ERRORS.SESSION_OPTED_OUT,
-    });
-  }
-
-  if (callSession.status !== 'prepared') {
-    throw new CallingError(
-      `CallSession in status "${callSession.status}" is not eligible for speech turns.`,
-      {
-        statusCode: 409,
-        code: CALLING_COMPLIANCE_ERRORS.SESSION_NOT_ELIGIBLE,
-      }
-    );
-  }
+  assertSessionSpeechStateEligible(callSession);
 
   if (
     lead.doNotCall === true ||
@@ -210,11 +235,14 @@ function assertSessionActiveEligibility({
     });
   }
 
-  if (campaign.status === 'cancelled') {
-    throw new CallingError('Cancelled campaign cannot run speech turns.', {
-      statusCode: 422,
-      code: CALLING_COMPLIANCE_ERRORS.CAMPAIGN_NOT_ACTIVE,
-    });
+  if (campaign.status !== 'active') {
+    throw new CallingError(
+      `Campaign in status "${campaign.status}" cannot run speech turns.`,
+      {
+        statusCode: 422,
+        code: CALLING_COMPLIANCE_ERRORS.CAMPAIGN_NOT_ACTIVE,
+      }
+    );
   }
 
   if (agent.status !== 'active' || agent.syncStatus !== 'synced') {
@@ -913,6 +941,7 @@ async function processSimulatedSpeechTurn({
 
   if (!isRecoveringExistingAssistant) {
     lockFilter.status = 'prepared';
+    lockFilter.telephonyState = { $in: AI_ELIGIBLE_TELEPHONY_STATES };
     lockFilter.optOutDetected = false;
     lockFilter.conversationStage = { $ne: 'opted_out' };
     lockFilter.requiresHumanHandover = { $ne: true };
@@ -937,15 +966,7 @@ async function processSimulatedSpeechTurn({
   if (!lockedSession) {
     const latestSession = await CallSession.findById(callSession._id).lean();
     if (latestSession && !isRecoveringExistingAssistant) {
-      if (latestSession.requiresHumanHandover === true) {
-        throw buildHandoverRejectionError(latestSession);
-      }
-      if (latestSession.optOutDetected === true || latestSession.conversationStage === 'opted_out') {
-        throw new CallingError('Conversation session is already opted out and closed.', {
-          statusCode: 409,
-          code: CALLING_COMPLIANCE_ERRORS.SESSION_OPTED_OUT,
-        });
-      }
+      assertSessionSpeechStateEligible(latestSession);
     }
     throw new CallingError('Another turn is currently in progress for this CallSession.', {
       statusCode: 409,
@@ -1719,41 +1740,33 @@ async function processSimulatedSpeechTurn({
           });
         }
 
-        const txLead = await Lead.findById(lead._id).session(session);
         const optOutReasonText =
           txAssistant.optOutReason || 'Explicit opt-out detected during simulated speech turn.';
 
-        if (_testHooks && _testHooks.failAtStep === 'lead_opt_out') {
-          throw new Error('Injected partial failure before Lead opt-out update.');
-        }
-
-        if (!txAssistant.leadOptOutApplied && txAssistant.optOutDetected) {
-          await Lead.findOneAndUpdate(
-            { _id: lead._id },
-            {
-              $set: {
-                doNotCall: true,
-                status: 'opted_out',
-                consentStatus: 'opted_out',
-                optedOutAt: (txLead && txLead.optedOutAt) || txNow,
-                optOutReason: optOutReasonText,
-                updatedBy: actor._id,
-              },
-            },
-            { new: true, session }
-          );
-        }
-
-        if (!txAssistant.queueCancelled && txAssistant.optOutDetected) {
-          await cancelQueuedCallsForLeadOptOut({
+        let optOutPropagation = null;
+        if (txAssistant.optOutDetected) {
+          optOutPropagation = await propagateLeadOptOutInTx({
             leadId: lead._id,
-            actor,
             reason: optOutReasonText,
-            now: txNow,
+            source: 'speech_turn',
+            actor,
             req,
+            now: txNow,
             session,
+            sourceCallSessionId: callSession._id,
+            sourceCallSessionAlreadyHandled: true,
             auditIdempotencyKey: `speech_turn:${callSession._id}:${input.turnId}:CALL_QUEUE_CANCELLED_OPT_OUT`,
+            skipLeadUpdate: Boolean(txAssistant.leadOptOutApplied),
+            skipQueueCancel: Boolean(txAssistant.queueCancelled),
+            _testHooks,
           });
+        } else {
+          if (_testHooks && _testHooks.failAtStep === 'lead_opt_out') {
+            throw new Error('Injected partial failure before Lead opt-out update.');
+          }
+          if (_testHooks && _testHooks.failAtStep === 'queue_cancel') {
+            throw new Error('Injected partial failure before CallQueue cancellation.');
+          }
         }
 
         if (_testHooks && _testHooks.failAtStep === 'session_update') {
@@ -1781,11 +1794,18 @@ async function processSimulatedSpeechTurn({
           sessionUpdate.placeholderConversation = false;
           sessionUpdate.lastTurnId = input.turnId;
 
+          if (currentSession.telephonyState === 'answered') {
+            sessionUpdate.telephonyState = 'in_progress';
+          }
+
           if (txAssistant.requiresHumanHandover) {
             sessionUpdate.requiresHumanHandover = true;
             sessionUpdate.handoverReason =
               txAssistant.handoverReason || 'Human counsellor handover requested.';
             sessionUpdate.handoverFlaggedAt = currentSession.handoverFlaggedAt || txNow;
+            if (currentSession.telephonyState && currentSession.telephonyState !== 'not_applicable') {
+              sessionUpdate.telephonyState = 'handover';
+            }
           }
 
           if (txAssistant.ambiguousRefusal) {
@@ -1797,6 +1817,14 @@ async function processSimulatedSpeechTurn({
             sessionUpdate.status = 'completed';
             sessionUpdate.outcome = 'simulated_completed';
             sessionUpdate.endedAt = currentSession.endedAt || txNow;
+            if (
+              currentSession.telephonyState &&
+              currentSession.telephonyState !== 'not_applicable' &&
+              !currentSession.requiresHumanHandover &&
+              currentSession.telephonyState !== 'handover'
+            ) {
+              sessionUpdate.telephonyState = 'opted_out';
+            }
           }
         }
 
@@ -1937,12 +1965,22 @@ async function processSimulatedSpeechTurn({
         return {
           releasedSession,
           completedAssistantTurn,
+          terminationTargets: optOutPropagation?.terminationTargets || [],
         };
       },
       { onWriteConflict: handleTxWriteConflict }
     );
 
     leaseReleased = true;
+
+    if (txCommitResult.terminationTargets && txCommitResult.terminationTargets.length > 0) {
+      await flushPendingProviderTerminations({
+        terminationTargets: txCommitResult.terminationTargets,
+        ...(bridgeClient ? { bridgeService: bridgeClient } : {}),
+        req,
+        actor,
+      });
+    }
     safeCallingLogger.info('Step 6D simulated speech turn completed', {
       callSessionId: String(callSession._id),
       turnId: input.turnId,

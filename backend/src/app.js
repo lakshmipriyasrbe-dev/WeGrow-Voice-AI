@@ -17,6 +17,7 @@ const campaignRoutes = require('./routes/campaignRoutes');
 const knowledgeRoutes = require('./routes/knowledgeRoutes');
 const agentRoutes = require('./routes/agentRoutes');
 const callingRoutes = require('./routes/callingRoutes');
+const internalRoutes = require('./routes/internalRoutes');
 
 function createApp({ enableLoginRateLimit = true } = {}) {
   const app = express();
@@ -34,6 +35,10 @@ function createApp({ enableLoginRateLimit = true } = {}) {
       credentials: true,
     })
   );
+
+  // Scoped raw-body capture for /api/internal/* so HMAC-SHA256 verifies exact raw wire bytes
+  // before JSON parsing, leaving existing /api/* routes' express.json behavior completely unchanged.
+  app.use('/api/internal', express.raw({ type: () => true, limit: '1mb' }), internalRoutes);
 
   app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());

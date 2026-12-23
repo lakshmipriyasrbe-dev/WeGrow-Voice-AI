@@ -3,21 +3,72 @@ const { CallingError, CALLING_COMPLIANCE_ERRORS } = require('./callingCompliance
 
 const MIN_INTERNAL_SECRET_LENGTH = 32;
 const PLACEHOLDER_INTERNAL_SECRET = 'change_this_to_a_shared_internal_secret';
+const PLACEHOLDER_EXACT_VALUES = Object.freeze([
+  PLACEHOLDER_INTERNAL_SECRET,
+  'replace_with_a_strong_shared_secret',
+  'your_internal_service_secret_here',
+]);
+const PLACEHOLDER_PREFIXES = Object.freeze([
+  'change_me',
+  'change-me',
+  'changeme',
+  'change_this',
+  'change-this',
+  'changethis',
+  'replace_me',
+  'replace-me',
+  'replaceme',
+  'replace_this',
+  'replace-this',
+  'replace_with',
+  'replace-with',
+  'placeholder_',
+  'placeholder-',
+  'your_secret',
+  'your-secret',
+  'your_internal',
+  'example_secret',
+  'example-secret',
+  'dummy_secret',
+  'dummy-secret',
+  'todo_',
+  'todo-',
+]);
 const NONCE_REGEX = /^[A-Za-z0-9_.:-]{16,128}$/;
 const TIMESTAMP_REGEX = /^\d{1,12}$/;
 const HEX_SHA256_REGEX = /^[0-9a-f]{64}$/;
 
+function isPlaceholderInternalSecret(secret) {
+  const cleaned = typeof secret === 'string' ? secret.trim() : '';
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (PLACEHOLDER_EXACT_VALUES.includes(lower)) {
+    return true;
+  }
+  if (PLACEHOLDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return true;
+  }
+  if (new Set(cleaned).size < 6) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeValidInternalSecret(secret) {
+  const cleaned = typeof secret === 'string' ? secret.trim() : '';
+  if (!cleaned || cleaned.length < MIN_INTERNAL_SECRET_LENGTH || isPlaceholderInternalSecret(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
 /**
- * Validates that INTERNAL_SERVICE_SECRET is present, >= 32 characters, and not the
- * example placeholder string. Fails closed otherwise.
+ * Validates that an internal secret is present, >= 32 characters, and not an
+ * obvious placeholder value or prefix. Fails closed otherwise.
  */
 function validateInternalSecret(secret) {
-  const cleaned = typeof secret === 'string' ? secret.trim() : '';
-  if (
-    !cleaned ||
-    cleaned.length < MIN_INTERNAL_SECRET_LENGTH ||
-    cleaned === PLACEHOLDER_INTERNAL_SECRET
-  ) {
+  const cleaned = normalizeValidInternalSecret(secret);
+  if (!cleaned) {
     throw new CallingError(
       'Internal service authentication secret is missing, too short, or invalid.',
       {
@@ -27,6 +78,27 @@ function validateInternalSecret(secret) {
     );
   }
   return cleaned;
+}
+
+function getValidInternalSecrets({ secret, previousSecret } = {}) {
+  const candidates = [secret, previousSecret];
+  const valid = [];
+  for (const raw of candidates) {
+    const cleaned = normalizeValidInternalSecret(raw);
+    if (cleaned && !valid.includes(cleaned)) {
+      valid.push(cleaned);
+    }
+  }
+  if (valid.length === 0) {
+    throw new CallingError(
+      'Internal service authentication secret is missing, too short, or invalid.',
+      {
+        statusCode: 503,
+        code: CALLING_COMPLIANCE_ERRORS.INTERNAL_AUTH_NOT_CONFIGURED,
+      }
+    );
+  }
+  return valid;
 }
 
 function computeBodySha256Hex(rawBody = '') {
@@ -104,6 +176,7 @@ function signInternalRequest({
 
 /**
  * Constant-time verification helper (mirrors Python verification semantics).
+ * Supports current + previous secret rotation when `previousSecret` or `validSecrets` is provided.
  */
 function verifyInternalSignature({
   method,
@@ -111,10 +184,28 @@ function verifyInternalSignature({
   rawBody = '',
   headers = {},
   secret,
+  previousSecret = '',
+  validSecrets = null,
   maxSkewSeconds = 60,
   nowEpochSec = Math.floor(Date.now() / 1000),
 }) {
-  const validSecret = validateInternalSecret(secret);
+  const effectiveSecrets =
+    Array.isArray(validSecrets) && validSecrets.length > 0
+      ? validSecrets
+          .map((item) => normalizeValidInternalSecret(item))
+          .filter(Boolean)
+      : getValidInternalSecrets({ secret, previousSecret });
+
+  if (effectiveSecrets.length === 0) {
+    throw new CallingError(
+      'Internal service authentication secret is missing, too short, or invalid.',
+      {
+        statusCode: 503,
+        code: CALLING_COMPLIANCE_ERRORS.INTERNAL_AUTH_NOT_CONFIGURED,
+      }
+    );
+  }
+
   const lowerHeaders = {};
   for (const [k, v] of Object.entries(headers || {})) {
     lowerHeaders[String(k).toLowerCase()] = v;
@@ -149,14 +240,25 @@ function verifyInternalSignature({
     nonce,
     bodySha256Hex: computeBodySha256Hex(rawBody),
   });
-  const expected = crypto
-    .createHmac('sha256', validSecret)
-    .update(canonical, 'utf8')
-    .digest('hex');
 
-  const expectedBuf = Buffer.from(expected, 'hex');
   const providedBuf = Buffer.from(sig, 'hex');
-  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+  let signatureMatched = false;
+
+  for (const candidateSecret of effectiveSecrets) {
+    const expected = crypto
+      .createHmac('sha256', candidateSecret)
+      .update(canonical, 'utf8')
+      .digest('hex');
+    const expectedBuf = Buffer.from(expected, 'hex');
+    if (
+      expectedBuf.length === providedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      signatureMatched = true;
+    }
+  }
+
+  if (!signatureMatched) {
     return { valid: false, code: 'INVALID_INTERNAL_SIGNATURE' };
   }
 
@@ -166,7 +268,9 @@ function verifyInternalSignature({
 module.exports = {
   MIN_INTERNAL_SECRET_LENGTH,
   PLACEHOLDER_INTERNAL_SECRET,
+  isPlaceholderInternalSecret,
   validateInternalSecret,
+  getValidInternalSecrets,
   computeBodySha256Hex,
   computeCanonicalSigningString,
   generateInternalNonce,
