@@ -1,11 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const net = require('net');
-const { spawn } = require('child_process');
 const request = require('supertest');
 const mongoose = require('mongoose');
 
@@ -13,6 +8,16 @@ process.env.NODE_ENV = 'test';
 process.env.MONGODB_TEST_URI = 'mongodb://localhost:27017/wegrow_voice_ai_test';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key-minimum-32-chars';
 process.env.CSRF_SECRET = process.env.CSRF_SECRET || 'test-csrf-secret-key-minimum-32-chars';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const {
+  startIsolatedMongod,
+  resolveMongodExecutable,
+  awaitProcessTermination,
+} = require('./helpers/isolatedMongoReplicaSet');
 
 const { env: envConfig } = require('../src/config/env');
 const { createApp } = require('../src/app');
@@ -51,115 +56,6 @@ const Campaign = require('../src/models/Campaign');
 
 const CURRENT_INTERNAL_SECRET = 'stage1a_current_internal_hmac_secret_min_32_bytes_2026';
 const PREVIOUS_INTERNAL_SECRET = 'stage1a_previous_internal_hmac_secret_min_32_bytes_2025';
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      server.close(() => resolve(addr.port));
-    });
-    server.on('error', reject);
-  });
-}
-
-async function startIsolatedMongod() {
-  const mongodPath = 'C:\\Program Files\\MongoDB\\Server\\9.0\\bin\\mongod.exe';
-  const port = await getFreePort();
-  const dbPath = fs.mkdtempSync(path.join(os.tmpdir(), 'wegrow-stage1a-rs-'));
-  const args = [
-    '--replSet',
-    'rsStage1aTest',
-    '--port',
-    String(port),
-    '--bind_ip',
-    '127.0.0.1',
-    '--dbpath',
-    dbPath,
-    '--oplogSize',
-    '50',
-  ];
-
-  const proc = spawn(mongodPath, args, { stdio: 'ignore' });
-  const directUri = `mongodb://127.0.0.1:${port}/wegrow_voice_ai_test?directConnection=true`;
-
-  try {
-    const start = Date.now();
-    while (Date.now() - start < 20000) {
-      try {
-        await mongoose.connect(directUri, { serverSelectionTimeoutMS: 500 });
-        break;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-      }
-    }
-
-    const admin = mongoose.connection.db.admin();
-    await admin.command({
-      replSetInitiate: {
-        _id: 'rsStage1aTest',
-        members: [{ _id: 0, host: `127.0.0.1:${port}` }],
-      },
-    });
-
-    let ready = false;
-    while (Date.now() - start < 25000) {
-      try {
-        const hello = await admin.command({ hello: 1 });
-        if (hello && hello.isWritablePrimary === true) {
-          ready = true;
-          break;
-        }
-      } catch {
-        // Wait for PRIMARY election
-      }
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-
-    if (!ready) {
-      await mongoose.disconnect();
-      throw new Error('Isolated replica-set mongod did not become PRIMARY in time.');
-    }
-
-    return { proc, dbPath, directUri };
-  } catch (err) {
-    try {
-      await mongoose.disconnect();
-    } catch {
-      // Ignore disconnect cleanup error
-    }
-    if (proc && proc.exitCode === null) proc.kill('SIGKILL');
-    fs.rmSync(dbPath, { recursive: true, force: true });
-    throw err;
-  }
-}
-
-async function stopIsolatedMongod(instance) {
-  if (!instance) return;
-  try {
-    await mongoose.disconnect();
-  } catch {
-    // Ignore disconnect cleanup error
-  }
-  if (instance.proc && instance.proc.exitCode === null) {
-    instance.proc.kill('SIGTERM');
-    await Promise.race([
-      new Promise((resolve) => instance.proc.once('exit', resolve)),
-      new Promise((resolve) => setTimeout(resolve, 3000)),
-    ]);
-    if (instance.proc.exitCode === null) {
-      instance.proc.kill('SIGKILL');
-      await new Promise((resolve) => setTimeout(resolve, 300));
-    }
-  }
-  if (instance.dbPath) {
-    try {
-      fs.rmSync(instance.dbPath, { recursive: true, force: true });
-    } catch {
-      // Windows file handle release delay is harmless in temp dir
-    }
-  }
-}
 
 function buildValidCampaignDoc(createdBy) {
   return {
@@ -260,7 +156,7 @@ function buildValidCallSessionDoc({
 }
 
 test('Module 7 Stage 1A: permissions, models, indexes, canonical hashing, transactions, and raw-body internal HMAC auth', async (t) => {
-  const mongoInstance = await startIsolatedMongod();
+  const mongoInstance = await startIsolatedMongod({ replicaSet: true, rsName: 'rsStage1aTest' });
   const prevSecretEnv = process.env.INTERNAL_SERVICE_SECRET;
   const prevPreviousSecretEnv = process.env.INTERNAL_SERVICE_PREVIOUS_SECRET;
   const prevMaxSkewEnv = process.env.INTERNAL_AUTH_MAX_SKEW_SECONDS;
@@ -274,7 +170,7 @@ test('Module 7 Stage 1A: permissions, models, indexes, canonical hashing, transa
     else process.env.INTERNAL_AUTH_MAX_SKEW_SECONDS = prevMaxSkewEnv;
     envConfig.INTERNAL_SERVICE_SECRET = prevEnvObjSecret;
     envConfig.INTERNAL_SERVICE_PREVIOUS_SECRET = prevEnvObjPrevious;
-    await stopIsolatedMongod(mongoInstance);
+    await mongoInstance.stop();
   });
 
   await Promise.all([
@@ -1033,4 +929,50 @@ test('Module 7 Stage 1A: permissions, models, indexes, canonical hashing, transa
       .send({ email: 'not-an-email', password: '' });
     assert.equal(loginRes.status, 400);
   });
+});
+
+test('H8 regression: isolatedMongoReplicaSet resolves mongod portably, handles spawn errors, and awaits termination cleanly', async (t) => {
+  const prevMongodPath = process.env.MONGOD_PATH;
+  t.after(() => {
+    if (prevMongodPath === undefined) delete process.env.MONGOD_PATH;
+    else process.env.MONGOD_PATH = prevMongodPath;
+  });
+
+  // 1. Respects MONGOD_PATH override when set, and resolves without throwing when unset
+  process.env.MONGOD_PATH = '/custom/bin/mongod';
+  assert.equal(resolveMongodExecutable(), '/custom/bin/mongod');
+  delete process.env.MONGOD_PATH;
+  const resolvedDefault = resolveMongodExecutable();
+  assert.equal(typeof resolvedDefault, 'string');
+  assert.ok(resolvedDefault.length > 0);
+
+  // 2. Non-existent MONGOD_PATH rejects cleanly via child-process 'error' without crashing and cleans temp dbPath
+  const missingBin = path.join(os.tmpdir(), `nonexistent-mongod-${Date.now()}`);
+  process.env.MONGOD_PATH = missingBin;
+  const beforeTempEntries = new Set(fs.readdirSync(os.tmpdir()));
+  await assert.rejects(
+    () => startIsolatedMongod({ replicaSet: false }),
+    /Failed to start isolated mongod/i
+  );
+  const afterTempEntries = fs.readdirSync(os.tmpdir());
+  const leakedDirs = afterTempEntries.filter(
+    (name) => name.startsWith('wegrow-test-standalone-') && !beforeTempEntries.has(name)
+  );
+  assert.deepEqual(leakedDirs, []);
+  delete process.env.MONGOD_PATH;
+
+  // 3. awaitProcessTermination waits until child exits cleanly (and cleans up temp dir safely)
+  const sleepProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore',
+  });
+  await awaitProcessTermination(sleepProc);
+  assert.ok(sleepProc.exitCode !== null || sleepProc.signalCode !== null);
+
+  // 4. Verified API doc lists exact Python internal callback route
+  const apiDoc = fs.readFileSync(
+    path.resolve(__dirname, '../../docs/API_DOCUMENTATION.md'),
+    'utf8'
+  );
+  assert.equal(apiDoc.includes('/internal/v1/calls/{call_session_id}/callbacks/dispatch'), false);
+  assert.equal(apiDoc.includes('/internal/v1/calls/{call_session_id}/callback'), true);
 });

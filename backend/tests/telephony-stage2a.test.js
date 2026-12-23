@@ -2,9 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const net = require('net');
 const { spawn } = require('child_process');
 const request = require('supertest');
 const mongoose = require('mongoose');
@@ -13,6 +11,8 @@ process.env.NODE_ENV = 'test';
 process.env.MONGODB_TEST_URI = 'mongodb://localhost:27017/wegrow_voice_ai_test';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key-minimum-32-chars';
 process.env.CSRF_SECRET = process.env.CSRF_SECRET || 'test-csrf-secret-key-minimum-32-chars';
+
+const { getFreePort, startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 
 const { env: envConfig } = require('../src/config/env');
 const { createApp } = require('../src/app');
@@ -28,7 +28,12 @@ const {
 } = require('../src/services/aiEngineBridgeService');
 const { processSimulatedTurn } = require('../src/services/conversationTurnService');
 const { processSimulatedSpeechTurn } = require('../src/services/speechTurnService');
-const { LIVE_CALLING_ENABLED, RECORDING_ENABLED } = require('../src/utils/callingCompliance');
+const { processInternalCallEvent } = require('../src/services/telephonyEventService');
+const {
+  LIVE_CALLING_ENABLED,
+  RECORDING_ENABLED,
+  CALLING_COMPLIANCE_ERRORS,
+} = require('../src/utils/callingCompliance');
 const User = require('../src/models/User');
 const Lead = require('../src/models/Lead');
 const Campaign = require('../src/models/Campaign');
@@ -44,17 +49,6 @@ const CallAttempt = require('../src/models/CallAttempt');
 const ProviderWebhookEvent = require('../src/models/ProviderWebhookEvent');
 
 const TEST_BRIDGE_SECRET = 'stage2a_internal_hmac_secret_min_32_characters_001';
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      server.close(() => resolve(addr.port));
-    });
-    server.on('error', reject);
-  });
-}
 
 function buildMinimalWavBuffer({ sampleRate = 16000, channels = 1, sampleCount = 160 } = {}) {
   const pcmData = Buffer.alloc(sampleCount * channels * 2);
@@ -140,96 +134,6 @@ async function stopTempFastApiServer(proc) {
     new Promise((resolve) => setTimeout(resolve, 2500)),
   ]);
   if (proc.exitCode === null) proc.kill('SIGKILL');
-}
-
-async function startIsolatedMongod({ replicaSet = true } = {}) {
-  const mongodPath = 'C:\\Program Files\\MongoDB\\Server\\9.0\\bin\\mongod.exe';
-  const port = await getFreePort();
-  const dbPath = fs.mkdtempSync(
-    path.join(os.tmpdir(), replicaSet ? 'wegrow-stage2a-rs-' : 'wegrow-stage2a-standalone-')
-  );
-  const args = replicaSet
-    ? ['--replSet', 'rsStage2aTest', '--port', String(port), '--bind_ip', '127.0.0.1', '--dbpath', dbPath, '--oplogSize', '50']
-    : ['--port', String(port), '--bind_ip', '127.0.0.1', '--dbpath', dbPath];
-
-  const proc = spawn(mongodPath, args, { stdio: 'ignore' });
-  const directUri = `mongodb://127.0.0.1:${port}/wegrow_voice_ai_test?directConnection=true`;
-
-  const waitReady = async () => {
-    const start = Date.now();
-    while (Date.now() - start < 20000) {
-      try {
-        await mongoose.connect(directUri, { serverSelectionTimeoutMS: 500 });
-        break;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-      }
-    }
-    if (replicaSet) {
-      const admin = mongoose.connection.db.admin();
-      await admin.command({
-        replSetInitiate: {
-          _id: 'rsStage2aTest',
-          members: [{ _id: 0, host: `127.0.0.1:${port}` }],
-        },
-      });
-      let ready = false;
-      while (Date.now() - start < 25000) {
-        try {
-          const hello = await admin.command({ hello: 1 });
-          if (hello && hello.isWritablePrimary === true) {
-            ready = true;
-            break;
-          }
-        } catch {
-          // Wait for PRIMARY
-        }
-        await new Promise((resolve) => setTimeout(resolve, 150));
-      }
-      if (!ready) throw new Error('Isolated replica-set mongod did not become PRIMARY in time.');
-    }
-  };
-
-  try {
-    await waitReady();
-    return {
-      proc,
-      dbPath,
-      directUri,
-      async stop() {
-        try {
-          await mongoose.disconnect();
-        } catch {
-          // Ignore disconnect error
-        }
-        if (proc.exitCode === null) {
-          proc.kill('SIGTERM');
-          await Promise.race([
-            new Promise((resolve) => proc.once('exit', resolve)),
-            new Promise((resolve) => setTimeout(resolve, 3000)),
-          ]);
-          if (proc.exitCode === null) {
-            proc.kill('SIGKILL');
-            await new Promise((resolve) => setTimeout(resolve, 300));
-          }
-        }
-        try {
-          fs.rmSync(dbPath, { recursive: true, force: true });
-        } catch {
-          // Ignore temp cleanup delay on Windows
-        }
-      },
-    };
-  } catch (err) {
-    try {
-      await mongoose.disconnect();
-    } catch {
-      // Ignore
-    }
-    if (proc.exitCode === null) proc.kill('SIGKILL');
-    fs.rmSync(dbPath, { recursive: true, force: true });
-    throw err;
-  }
 }
 
 async function seedCallingFixture({ suffix = '01', telephonyState = 'not_applicable' } = {}) {
@@ -533,7 +437,7 @@ test('Module 7 Stage 2A: canonical timestamps, upgraded bridge, transactional we
   assert.equal(LIVE_CALLING_ENABLED, false);
   assert.equal(RECORDING_ENABLED, false);
 
-  const rsMongo = await startIsolatedMongod({ replicaSet: true });
+  const rsMongo = await startIsolatedMongod({ replicaSet: true, rsName: 'rsStage2aTest' });
   const prevSecretEnv = process.env.INTERNAL_SERVICE_SECRET;
   const prevPrevSecretEnv = process.env.INTERNAL_SERVICE_PREVIOUS_SECRET;
   const prevEnvSecret = envConfig.INTERNAL_SERVICE_SECRET;
@@ -1096,5 +1000,71 @@ test('Module 7 Stage 2A: canonical timestamps, upgraded bridge, transactional we
       .send(rawBody);
     assert.equal(res.status, 503);
     assert.equal(res.body.error?.code || res.body.code, 'TRANSACTIONS_UNSUPPORTED');
+  });
+
+  await t.test('H2 regression: retryable failure webhooks must not reopen human handover queues', async () => {
+    const cases = [
+      { label: 'mid_call_disconnect', telephonyState: 'interrupted', eventType: 'call.interrupted.simulated' },
+      { label: 'provider_timeout', telephonyState: 'interrupted', eventType: 'call.timeout.simulated' },
+      { label: 'busy', telephonyState: 'busy', eventType: 'call.busy.simulated' },
+      { label: 'no_answer', telephonyState: 'no_answer', eventType: 'call.no_answer.simulated' },
+      { label: 'network_error', telephonyState: 'failed', eventType: 'call.failed.simulated' },
+    ];
+
+    for (const tc of cases) {
+      const fx = await seedCallingFixture({ suffix: `h2_${tc.label}`, telephonyState: 'handover' });
+      await CallSession.updateOne(
+        { _id: fx.callSession._id },
+        {
+          $set: {
+            requiresHumanHandover: true,
+            conversationStage: 'handover',
+            handoverReason: 'Escalated before disconnect',
+            handoverFlaggedAt: new Date(),
+          },
+        }
+      );
+
+      const whRes = await processInternalCallEvent({
+        payload: {
+          providerName: 'simulated_local_adapter',
+          providerEventId: `evt_h2_${tc.label}_${Date.now()}`,
+          providerCallId: fx.callSession.providerCallId,
+          callSessionId: String(fx.callSession._id),
+          eventType: tc.eventType,
+          telephonyState: tc.telephonyState,
+          sequenceNumber: 2,
+          eventTimestamp: new Date().toISOString(),
+          failureCode: `SIMULATED_${tc.label.toUpperCase()}`,
+        },
+      });
+      assert.equal(whRes.accepted, true);
+      assert.equal(whRes.processingStatus, 'processed');
+
+      const qAfter = await CallQueue.findById(fx.queueItem._id).lean();
+      assert.equal(qAfter.status, 'cancelled', `${tc.label}: handover queue must be cancelled, not retry_scheduled`);
+      assert.equal(qAfter.logicalAttemptCycle, 1, `${tc.label}: handover must not bump logicalAttemptCycle`);
+      assert.equal(qAfter.pendingExecutionIdempotencyKey, null);
+      assert.equal(qAfter.activeSessionId, null);
+      assert.equal(qAfter.terminalReason, 'Closed with human handover preserved.');
+
+      const sessAfter = await CallSession.findById(fx.callSession._id).lean();
+      assert.equal(sessAfter.requiresHumanHandover, true);
+      assert.equal(sessAfter.telephonyState, 'handover');
+      assert.equal(sessAfter.conversationStage, 'handover');
+
+      await assert.rejects(
+        () =>
+          processSimulatedTurn({
+            callSessionId: String(fx.callSession._id),
+            actor: fx.admin,
+            payload: {
+              turnId: `turn_h2_${tc.label}_1`,
+              studentMessage: 'Can we continue?',
+            },
+          }),
+        (err) => err && err.statusCode === 409 && err.code === CALLING_COMPLIANCE_ERRORS.SESSION_HANDOVER_REQUIRED
+      );
+    }
   });
 });

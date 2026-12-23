@@ -1227,4 +1227,190 @@ test('Module 6 Step 2 integration & compliance suite on wegrow_voice_ai_test', a
     assert.equal(capturedMeta.consentEvidenceContent, '[REDACTED]');
     assert.equal(capturedMeta.consentEvidenceRef, lead.consentEvidenceRef);
   });
+
+  await t.test('H1 regression: blocks duplicate queues while prepared, preserves single-doc retries, and allows enqueue after terminal state', async () => {
+    await cleanCallingTestData();
+    const { now, adminUser, lead, campaign, agent } = await createBaselineFixtures();
+
+    assert.equal(CallQueue.ACTIVE_QUEUE_STATUSES.includes('prepared'), true);
+
+    const first = await enqueueCompliantCall({
+      actor: adminUser,
+      now,
+      payload: {
+        campaignId: String(campaign._id),
+        leadId: String(lead._id),
+        agentId: String(agent._id),
+        idempotencyKey: `enq_h1_first_${Date.now()}`,
+        maxAttempts: 3,
+        cooldownMinutes: 60,
+      },
+    });
+    assert.equal(first.queueItem.status, 'pending');
+
+    const lease1 = await acquireCallQueueLease({
+      actor: adminUser,
+      now,
+      payload: {
+        campaignId: String(campaign._id),
+        workerId: 'h1-worker-1',
+        leaseDurationMs: 30000,
+      },
+    });
+    assert.equal(lease1.acquired, true);
+
+    const prep1 = await prepareCallDispatch({
+      actor: adminUser,
+      now,
+      payload: {
+        callQueueId: String(first.queueItem._id),
+        leaseToken: lease1.leaseToken,
+        operationId: lease1.operationId,
+        fenceToken: lease1.fenceToken,
+        dispatchIdempotencyKey: `disp_h1_1_${Date.now()}`,
+        mode: 'compliance_dry_run',
+      },
+    });
+    assert.equal(prep1.queueItem.status, 'prepared');
+
+    // Past cooldown (3 hours later), evaluatePreDialCompliance + enqueueCompliantCall + raw index all block duplicate while 'prepared'
+    const later = new Date(now.getTime() + 3 * 60 * 60 * 1000);
+    const gateDup = await evaluatePreDialCompliance({
+      campaignId: String(campaign._id),
+      leadId: String(lead._id),
+      agentId: String(agent._id),
+      now: later,
+      stage: 'enqueue',
+    });
+    assert.equal(gateDup.allowed, false);
+    assert.ok(
+      gateDup.failures.some(
+        (f) => f.code === CALLING_COMPLIANCE_ERRORS.DUPLICATE_ACTIVE_QUEUE_ITEM
+      )
+    );
+
+    await assert.rejects(
+      () =>
+        enqueueCompliantCall({
+          actor: adminUser,
+          now: later,
+          payload: {
+            campaignId: String(campaign._id),
+            leadId: String(lead._id),
+            agentId: String(agent._id),
+            idempotencyKey: `enq_h1_dup_prepared_${Date.now()}`,
+          },
+        }),
+      (err) =>
+        err.code === CALLING_COMPLIANCE_ERRORS.DUPLICATE_ACTIVE_QUEUE_ITEM &&
+        err.statusCode === 409
+    );
+
+    // Partial unique index enforces uniqueness at MongoDB collection level for 'prepared'
+    await assert.rejects(
+      () =>
+        CallQueue.create({
+          campaignId: campaign._id,
+          campaignLeadId: first.queueItem.campaignLeadId,
+          leadId: lead._id,
+          agentId: agent._id,
+          agentVersionId: first.queueItem.agentVersionId,
+          agentVersion: 1,
+          agentSnapshotHash: first.queueItem.agentSnapshotHash,
+          linkedKnowledgeVersions: first.queueItem.linkedKnowledgeVersions,
+          consentSnapshot: first.queueItem.consentSnapshot,
+          eligibilityDecision: first.queueItem.eligibilityDecision,
+          maskedMobile: first.queueItem.maskedMobile,
+          mobileHash: first.queueItem.mobileHash,
+          idempotencyKey: `raw_dup_prepared_${Date.now()}`,
+          requestPayloadHash: 'raw_dup_hash',
+          status: 'prepared',
+          attemptCount: 0,
+          maxAttempts: 3,
+          cooldownMinutes: 60,
+          nextAttemptAt: later,
+          createdBy: adminUser._id,
+          updatedBy: adminUser._id,
+        }),
+      (err) => err && err.code === 11000
+    );
+
+    // Simulate attempt 1 CallSession ending without answer, then schedule retry on the exact same CallQueue document
+    await CallSession.updateOne(
+      { _id: prep1.callSession._id },
+      {
+        $set: {
+          status: 'failed',
+          outcome: 'simulated_failed',
+          failureCode: 'SIMULATED_NO_ANSWER',
+          endedAt: now,
+        },
+      }
+    );
+
+    const retried = await scheduleQueueRetry({
+      actor: adminUser,
+      now,
+      payload: {
+        callQueueId: String(first.queueItem._id),
+        failureCode: 'SIMULATED_NO_ANSWER',
+        failureReason: 'No answer on attempt 1',
+      },
+    });
+    assert.equal(retried.status, 'retry_scheduled');
+
+    const retryAt = new Date('2026-12-15T13:30:00+05:30');
+    const lease2 = await acquireCallQueueLease({
+      actor: adminUser,
+      now: retryAt,
+      payload: {
+        campaignId: String(campaign._id),
+        workerId: 'h1-worker-2',
+        leaseDurationMs: 30000,
+      },
+    });
+    assert.equal(lease2.acquired, true);
+    assert.equal(String(lease2.queueItem._id), String(first.queueItem._id));
+
+    const prep2 = await prepareCallDispatch({
+      actor: adminUser,
+      now: retryAt,
+      payload: {
+        callQueueId: String(first.queueItem._id),
+        leaseToken: lease2.leaseToken,
+        operationId: lease2.operationId,
+        fenceToken: lease2.fenceToken,
+        dispatchIdempotencyKey: `disp_h1_2_${Date.now()}`,
+        mode: 'compliance_dry_run',
+      },
+    });
+    assert.equal(String(prep2.queueItem._id), String(first.queueItem._id));
+    assert.equal(prep2.queueItem.status, 'prepared');
+    assert.equal(prep2.queueItem.attemptCount, 2);
+
+    // After previous queue reaches terminal status ('completed'), a fresh enqueue is permitted
+    await CallQueue.updateOne(
+      { _id: first.queueItem._id },
+      { $set: { status: 'completed', completedAt: retryAt } }
+    );
+    await CallSession.updateMany(
+      { callQueueId: first.queueItem._id, status: 'prepared' },
+      { $set: { status: 'completed', outcome: 'simulated_completed', endedAt: retryAt } }
+    );
+
+    const postTerminalWindow = new Date('2026-12-17T11:00:00+05:30');
+    const secondQueue = await enqueueCompliantCall({
+      actor: adminUser,
+      now: postTerminalWindow,
+      payload: {
+        campaignId: String(campaign._id),
+        leadId: String(lead._id),
+        agentId: String(agent._id),
+        idempotencyKey: `enq_h1_after_terminal_${Date.now()}`,
+      },
+    });
+    assert.equal(secondQueue.idempotentReplay, false);
+    assert.notEqual(String(secondQueue.queueItem._id), String(first.queueItem._id));
+    assert.equal(secondQueue.queueItem.status, 'pending');
+  });
 });

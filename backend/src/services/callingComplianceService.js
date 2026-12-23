@@ -727,6 +727,34 @@ async function evaluatePreDialCompliance(rawInput) {
     session,
   });
 
+    const existingActiveQueue =
+      rawInput.stage === 'enqueue' && !rawInput.queueItem && campaign?._id && lead?._id
+        ? await (session
+            ? CallQueue.findOne({
+                campaignId: campaign._id,
+                leadId: lead._id,
+                status: { $in: CallQueue.ACTIVE_QUEUE_STATUSES },
+              })
+                .select('_id status')
+                .session(session)
+                .lean()
+            : CallQueue.findOne({
+                campaignId: campaign._id,
+                leadId: lead._id,
+                status: { $in: CallQueue.ACTIVE_QUEUE_STATUSES },
+              })
+                .select('_id status')
+                .lean())
+        : null;
+    if (existingActiveQueue) {
+      addFailure(
+        failures,
+        CALLING_COMPLIANCE_ERRORS.DUPLICATE_ACTIVE_QUEUE_ITEM,
+        'Lead already has an active queued call for this Campaign.',
+        409
+      );
+    }
+
   const allowed = failures.length === 0;
   const reasonCodes = failures.map((f) => f.code);
   const leadEval = evaluateLeadCampaignEligibility(lead);
@@ -834,6 +862,20 @@ async function enqueueCompliantCall({ actor, payload, now = new Date(), req = nu
       statusCode: gate.primaryFailure.statusCode,
       code: gate.primaryFailure.code,
       details: { reasonCodes: gate.eligibilityDecision.reasonCodes },
+    });
+  }
+
+  const existingActiveQueue = await CallQueue.findOne({
+    campaignId: gate.campaign._id,
+    leadId: gate.lead._id,
+    status: { $in: CallQueue.ACTIVE_QUEUE_STATUSES },
+  })
+    .select('_id status')
+    .lean();
+  if (existingActiveQueue) {
+    throw new CallingError('Lead already has an active queued call for this Campaign.', {
+      statusCode: 409,
+      code: CALLING_COMPLIANCE_ERRORS.DUPLICATE_ACTIVE_QUEUE_ITEM,
     });
   }
 
@@ -1141,7 +1183,12 @@ async function flushCallQueueOnGate2BlockInTx({
 
   const isCampaignCancelledBlock = Boolean(
     gate.primaryFailure.code === CALLING_COMPLIANCE_ERRORS.CAMPAIGN_NOT_ACTIVE &&
-      (!campaignDoc || campaignDoc.status === 'cancelled')
+      (!campaignDoc || ['cancelled', 'completed'].includes(campaignDoc.status))
+  );
+  const isCampaignCompletedBlock = Boolean(
+    gate.primaryFailure.code === CALLING_COMPLIANCE_ERRORS.CAMPAIGN_NOT_ACTIVE &&
+      campaignDoc &&
+      campaignDoc.status === 'completed'
   );
   const isCampaignPausedBlock = Boolean(
     gate.primaryFailure.code === CALLING_COMPLIANCE_ERRORS.CAMPAIGN_NOT_ACTIVE &&
@@ -1186,6 +1233,10 @@ async function flushCallQueueOnGate2BlockInTx({
   const preserveIdentityUntilTerm = Boolean(
     openSess && needsTerm && openSess.providerTerminationStatus !== 'completed'
   );
+  const blockReasonCode = isCampaignCompletedBlock
+    ? 'CAMPAIGN_COMPLETED'
+    : gate.primaryFailure.code;
+  const blockReasonText = isCampaignCompletedBlock ? 'Campaign completed' : sanitizedReason;
 
   await CallQueue.findOneAndUpdate(
     {
@@ -1200,12 +1251,12 @@ async function flushCallQueueOnGate2BlockInTx({
         leaseToken: null,
         workerId: null,
         leaseExpiresAt: null,
-        lastFailureCode: gate.primaryFailure.code,
-        lastFailureReason: sanitizedReason,
+        lastFailureCode: blockReasonCode,
+        lastFailureReason: blockReasonText,
         ...(isTerminalCancellation
           ? {
-              cancelledReason: sanitizedReason,
-              terminalReason: sanitizedReason,
+              cancelledReason: blockReasonText,
+              terminalReason: blockReasonText,
               completedAt: now,
               ...(preserveIdentityUntilTerm
                 ? {}
@@ -1254,9 +1305,9 @@ async function flushCallQueueOnGate2BlockInTx({
               ? 'cancelled'
               : 'not_applicable',
           endedAt: now,
-          failureCode: gate.primaryFailure.code,
-          failureReason: sanitizedReason,
-          terminalReason: sanitizedReason,
+          failureCode: blockReasonCode,
+          failureReason: blockReasonText,
+          terminalReason: isCampaignCompletedBlock ? 'campaign_completed' : blockReasonText,
           pendingTurnId: '',
           pendingTurnLeaseToken: '',
           pendingTurnLeaseExpiresAt: null,
@@ -1264,7 +1315,11 @@ async function flushCallQueueOnGate2BlockInTx({
             ? {
                 pendingProviderTermination: true,
                 providerTerminationStatus: 'pending',
-                providerTerminationReason: isCampaignPausedBlock ? 'campaign_paused' : sanitizedReason,
+                providerTerminationReason: isCampaignCompletedBlock
+                  ? 'campaign_completed'
+                  : isCampaignPausedBlock
+                    ? 'campaign_paused'
+                    : sanitizedReason,
                 providerTerminationRequestedAt: openSess.providerTerminationRequestedAt || now,
               }
             : {}),
@@ -1279,8 +1334,8 @@ async function flushCallQueueOnGate2BlockInTx({
         $set: {
           status: closeStatus,
           endedAt: now,
-          failureCode: gate.primaryFailure.code,
-          failureReason: sanitizedReason,
+          failureCode: blockReasonCode,
+          failureReason: blockReasonText,
         },
       },
       { session }
@@ -1288,7 +1343,11 @@ async function flushCallQueueOnGate2BlockInTx({
     if (needsTerm && openSess.providerTerminationStatus !== 'completed') {
       terminationTargets.push({
         callSessionId: String(openSess._id),
-        reason: isCampaignPausedBlock ? 'campaign_paused' : 'cancelled',
+        reason: isCampaignCompletedBlock
+          ? 'campaign_completed'
+          : isCampaignPausedBlock
+            ? 'campaign_paused'
+            : 'cancelled',
       });
     }
   }
@@ -1319,7 +1378,7 @@ async function flushCallQueueOnGate2BlockInTx({
 async function prepareAsyncWebhookCallDispatch({
   actor,
   input,
-  now,
+  now: rawNow = null,
   req,
   injectFailureBeforeFinalize,
   bridgeService,
@@ -1327,6 +1386,8 @@ async function prepareAsyncWebhookCallDispatch({
   dispatchRequestHash,
   _testHooks,
 }) {
+  const hasExplicitNow = rawNow instanceof Date;
+  const now = hasExplicitNow ? rawNow : new Date();
   // Phase 1: Atomic replica-set transaction before ANY external Python HTTP call.
   const preTxResult = await (async () => {
     const maxAttempts = 6;
@@ -1391,9 +1452,10 @@ async function prepareAsyncWebhookCallDispatch({
 
             const nextAttemptNumber = claimedQueue.attemptCount + 1;
             const attemptIdempotencyKey = `${input.dispatchIdempotencyKey}:attempt:${nextAttemptNumber}`;
-            const logicalIdempotencyKey =
+            let effectiveLogicalCycle = claimedQueue.logicalAttemptCycle || 1;
+            let logicalIdempotencyKey =
               claimedQueue.pendingExecutionIdempotencyKey ||
-              `exec:${claimedQueue._id}:cycle:${claimedQueue.logicalAttemptCycle || 1}`;
+              `exec:${claimedQueue._id}:cycle:${effectiveLogicalCycle}`;
             const correlationId = input.correlationId || `corr_${crypto.randomUUID()}`;
 
             let callSession = null;
@@ -1435,6 +1497,23 @@ async function prepareAsyncWebhookCallDispatch({
             }
 
             if (!callSession) {
+              if (claimedQueue.pendingExecutionIdempotencyKey) {
+                // Prior session already closed without leaving a reusable 'prepared' session;
+                // advance cycle so we never replay a terminated prior call onto a new CallSession.
+                effectiveLogicalCycle += 1;
+                logicalIdempotencyKey = `exec:${claimedQueue._id}:cycle:${effectiveLogicalCycle}`;
+                await CallQueue.updateOne(
+                  { _id: claimedQueue._id, status: 'dispatching', fenceToken: claimedQueue.fenceToken },
+                  {
+                    $set: {
+                      logicalAttemptCycle: effectiveLogicalCycle,
+                      pendingExecutionIdempotencyKey: logicalIdempotencyKey,
+                      activeSessionId: null,
+                    },
+                  },
+                  { session }
+                );
+              }
               const [createdSession] = await CallSession.create(
                 [
                   {
@@ -1876,19 +1955,35 @@ async function prepareAsyncWebhookCallDispatch({
           const concurrentCampaignChanged = Boolean(
             !latestCampaign || latestCampaign.status !== 'active'
           );
+          const isSameOperationWebhookAdvance = Boolean(
+            !concurrentOptOut &&
+              !concurrentCampaignChanged &&
+              latestSession &&
+              String(latestSession._id) === String(callSession._id) &&
+              (latestSession.lastWebhookSequence || 0) >= 1 &&
+              latestQueue &&
+              latestQueue.operationId === claimedQueue.operationId &&
+              (latestQueue.recoveryCount || 0) === (claimedQueue.recoveryCount || 0) &&
+              (latestQueue.fenceToken === claimedQueue.fenceToken ||
+                latestQueue.fenceToken === claimedQueue.fenceToken + 1)
+          );
+
           const fenceBroken = Boolean(
-            !latestQueue ||
-              latestQueue.fenceToken !== claimedQueue.fenceToken ||
-              (latestQueue.operationId !== claimedQueue.operationId &&
-                latestQueue.status === 'leased')
+            !isSameOperationWebhookAdvance &&
+              (!latestQueue ||
+                latestQueue.fenceToken !== claimedQueue.fenceToken ||
+                (latestQueue.operationId !== claimedQueue.operationId &&
+                  latestQueue.status === 'leased'))
           );
 
           // Note: if telephonyEventService already processed an early webhook for THIS same
-          // callSession & operationId, latestQueue may already be 'prepared' or terminal with matching fenceToken.
+          // callSession & operationId (including terminal/retryable failure webhooks that bumped
+          // fenceToken once), preserve its transition cleanly instead of throwing 409.
           const allowedWebhookAdvancedQueue = Boolean(
             latestQueue &&
-              latestQueue.fenceToken === claimedQueue.fenceToken &&
               latestQueue.operationId === claimedQueue.operationId &&
+              (latestQueue.fenceToken === claimedQueue.fenceToken ||
+                isSameOperationWebhookAdvance) &&
               ['dispatching', 'prepared', 'completed', 'retry_scheduled', 'failed', 'cancelled'].includes(
                 latestQueue.status
               )
@@ -1898,7 +1993,7 @@ async function prepareAsyncWebhookCallDispatch({
           if (
             concurrentOptOut ||
             concurrentCampaignChanged ||
-            concurrentSessionClosed ||
+            (concurrentSessionClosed && !isSameOperationWebhookAdvance) ||
             fenceBroken ||
             !allowedWebhookAdvancedQueue
           ) {
@@ -2190,18 +2285,24 @@ async function prepareAsyncWebhookCallDispatch({
           }
 
           let updatedAttempt = await CallAttempt.findById(callAttempt._id).session(session);
-          if (updatedAttempt && updatedAttempt.status === 'prepared') {
-            updatedAttempt = await CallAttempt.findOneAndUpdate(
-              { _id: callAttempt._id, status: 'prepared' },
-              {
-                $set: {
-                  ...(updatedAttempt.providerCallId ? {} : { providerCallId: bridgeExecution.providerCallId }),
-                  ...(updatedAttempt.providerName ? {} : { providerName: 'simulated_local_adapter' }),
-                  idempotentReplayFromEngine: Boolean(bridgeExecution.idempotentReplay),
-                },
-              },
-              { new: true, session }
-            );
+          if (updatedAttempt) {
+            const attemptPatch = {};
+            if (!updatedAttempt.providerCallId && bridgeExecution.providerCallId) {
+              attemptPatch.providerCallId = bridgeExecution.providerCallId;
+            }
+            if (!updatedAttempt.providerName) {
+              attemptPatch.providerName = 'simulated_local_adapter';
+            }
+            if (Boolean(bridgeExecution.idempotentReplay) && !updatedAttempt.idempotentReplayFromEngine) {
+              attemptPatch.idempotentReplayFromEngine = true;
+            }
+            if (Object.keys(attemptPatch).length > 0) {
+              updatedAttempt = await CallAttempt.findOneAndUpdate(
+                { _id: callAttempt._id },
+                { $set: attemptPatch },
+                { new: true, session }
+              );
+            }
           }
 
           await recordSanitizedCallingAudit({
@@ -2259,7 +2360,7 @@ async function prepareAsyncWebhookCallDispatch({
       await flushPendingProviderTerminations({
         terminationTargets: postTxResult.terminationTargets,
         bridgeService,
-        now,
+        ...(hasExplicitNow ? { now } : {}),
         req,
         actor,
       });
@@ -2287,13 +2388,15 @@ async function prepareAsyncWebhookCallDispatch({
 async function prepareCallDispatch({
   actor,
   payload,
-  now = new Date(),
+  now: rawNow = null,
   req = null,
   injectFailureBeforeFinalize = null,
   bridgeService = aiEngineBridgeService,
   dispatchRequestHash = '',
   _testHooks = null,
 }) {
+  const hasExplicitNow = rawNow instanceof Date;
+  const now = hasExplicitNow ? rawNow : new Date();
   await assertCanDispatchCalls(actor, { req, action: 'CALL_DISPATCH_PREPARE' });
 
   const input = parseOrThrow(prepareDispatchSchema, payload);
@@ -2359,7 +2462,7 @@ async function prepareCallDispatch({
     return prepareAsyncWebhookCallDispatch({
       actor,
       input,
-      now,
+      ...(hasExplicitNow ? { now } : {}),
       req,
       injectFailureBeforeFinalize,
       bridgeService,
@@ -2895,11 +2998,13 @@ async function prepareCallDispatch({
 async function dispatchNextQueuedCall({
   actor,
   payload,
-  now = new Date(),
+  now: rawNow = null,
   req = null,
   bridgeService = aiEngineBridgeService,
   _testHooks = null,
 } = {}) {
+  const hasExplicitNow = rawNow instanceof Date;
+  const now = hasExplicitNow ? rawNow : new Date();
   await assertCanDispatchCalls(actor, { req, action: 'CALL_QUEUE_DISPATCH_NEXT' });
 
   const input = parseOrThrow(dispatchNextQueueSchema, payload);
@@ -3046,7 +3151,7 @@ async function dispatchNextQueuedCall({
 
     const prepRes = await prepareCallDispatch({
       actor,
-      now,
+      ...(hasExplicitNow ? { now } : {}),
       req,
       bridgeService,
       dispatchRequestHash,
@@ -3596,7 +3701,7 @@ async function propagateLeadOptOutInTx({
     throw new Error('Injected partial failure before CallQueue cancellation.');
   }
 
-  const cancellableQueueStatuses = [...CallQueue.ACTIVE_QUEUE_STATUSES, 'prepared'];
+  const cancellableQueueStatuses = [...CallQueue.ACTIVE_QUEUE_STATUSES];
   let cancelledQueueCount = 0;
   if (!skipQueueCancel) {
     const queueResult = await CallQueue.updateMany(
@@ -3814,7 +3919,7 @@ async function probeRestartProofOn404({
 async function flushPendingProviderTerminations({
   terminationTargets = [],
   bridgeService = aiEngineBridgeService,
-  now = new Date(),
+  now = null,
   req = null,
   actor = null,
   workerId = 'calling-termination-flush',
@@ -3825,7 +3930,11 @@ async function flushPendingProviderTerminations({
   const recoveryConfig = getTerminationRecoveryConfig();
   const effectiveWorkerId = String(workerId || 'calling-termination-flush').slice(0, 128);
   const resolveNow = () =>
-    typeof _testHooks?.getNow === 'function' ? _testHooks.getNow() : now;
+    typeof _testHooks?.getNow === 'function'
+      ? _testHooks.getNow()
+      : now instanceof Date
+        ? now
+        : new Date();
 
   const results = [];
   const seen = new Set();
@@ -4558,7 +4667,7 @@ async function propagateCampaignStopInTx({
     });
   }
 
-  if (!['paused', 'cancelled'].includes(targetStatus)) {
+  if (!['paused', 'cancelled', 'completed'].includes(targetStatus)) {
     throw new CallingError(`Unsupported campaign stop propagation status: ${targetStatus}`, {
       statusCode: 400,
       code: 'VALIDATION_ERROR',
@@ -4566,9 +4675,12 @@ async function propagateCampaignStopInTx({
   }
 
   const isCancel = targetStatus === 'cancelled';
+  const isCompleted = targetStatus === 'completed';
+  const isTerminalStop = isCancel || isCompleted;
   const sanitizedReason = redactPiiFromText(reason || '').trim().slice(0, 300);
   const effectiveReason =
-    sanitizedReason || (isCancel ? 'Campaign cancelled' : 'Campaign paused');
+    sanitizedReason ||
+    (isCompleted ? 'Campaign completed' : isCancel ? 'Campaign cancelled' : 'Campaign paused');
 
   const openSessions = await CallSession.find({
     campaignId,
@@ -4619,9 +4731,17 @@ async function propagateCampaignStopInTx({
         openSess.providerTerminationStatus !== 'completed'
     );
 
-    const closeStatus = isCancel || preserveOptOut || preserveHandover ? 'cancelled' : 'interrupted';
-    const closeCode = isCancel ? 'CAMPAIGN_CANCELLED' : 'CAMPAIGN_PAUSED';
-    const terminationReasonCode = isCancel ? 'campaign_cancelled' : 'campaign_paused';
+    const closeStatus = isTerminalStop || preserveOptOut || preserveHandover ? 'cancelled' : 'interrupted';
+    const closeCode = isCompleted
+      ? 'CAMPAIGN_COMPLETED'
+      : isCancel
+        ? 'CAMPAIGN_CANCELLED'
+        : 'CAMPAIGN_PAUSED';
+    const terminationReasonCode = isCompleted
+      ? 'campaign_completed'
+      : isCancel
+        ? 'campaign_cancelled'
+        : 'campaign_paused';
 
     const sessionSet = {
       status: closeStatus,
@@ -4730,7 +4850,7 @@ async function propagateCampaignStopInTx({
     const closedInfo = closedByQueueId.get(qIdStr) || null;
     const hasUnresolvedTerm = unresolvedQueueIdSet.has(qIdStr);
 
-    if (isCancel) {
+    if (isTerminalStop) {
       const cancelSet = {
         status: 'cancelled',
         leaseToken: null,
@@ -4765,7 +4885,52 @@ async function propagateCampaignStopInTx({
     }
 
     // Campaign Pause rules
-    if (q.status === 'pending' || q.status === 'retry_scheduled') {
+    if (q.status === 'pending') {
+      preservedPausedQueueCount += 1;
+      continue;
+    }
+
+    if (q.status === 'retry_scheduled' && !hasUnresolvedTerm && !closedInfo) {
+      if (!q.pendingExecutionIdempotencyKey && !q.activeSessionId) {
+        preservedPausedQueueCount += 1;
+        continue;
+      }
+      const danglingSess = q.activeSessionId
+        ? await CallSession.findById(q.activeSessionId)
+            .select('_id status pendingProviderTermination providerTerminationStatus')
+            .session(session)
+            .lean()
+        : null;
+      const stillOpenOrTerminating = Boolean(
+        danglingSess &&
+          (danglingSess.status === 'prepared' ||
+            danglingSess.pendingProviderTermination === true ||
+            danglingSess.providerTerminationStatus === 'pending' ||
+            danglingSess.providerTerminationStatus === 'failed')
+      );
+      if (!stillOpenOrTerminating) {
+        const cleanedQ = await CallQueue.findOneAndUpdate(
+          { _id: q._id, status: 'retry_scheduled', fenceToken: q.fenceToken },
+          {
+            $set: {
+              activeSessionId: null,
+              pendingExecutionIdempotencyKey: null,
+              lastFailureCode: 'CAMPAIGN_PAUSED',
+              lastFailureReason: effectiveReason,
+              updatedBy: actor?._id || null,
+            },
+            $inc: {
+              logicalAttemptCycle: 1,
+              fenceToken: 1,
+            },
+          },
+          { new: true, session }
+        );
+        if (cleanedQ) {
+          pausedRetryScheduledQueueCount += 1;
+        }
+        continue;
+      }
       preservedPausedQueueCount += 1;
       continue;
     }
@@ -4928,9 +5093,11 @@ async function propagateCampaignStopInTx({
   await recordSanitizedCallingAudit({
     req,
     actor,
-    action: isCancel
-      ? 'CAMPAIGN_CALL_PROPAGATION_CANCELLED'
-      : 'CAMPAIGN_CALL_PROPAGATION_PAUSED',
+    action: isCompleted
+      ? 'CAMPAIGN_CALL_PROPAGATION_COMPLETED'
+      : isCancel
+        ? 'CAMPAIGN_CALL_PROPAGATION_CANCELLED'
+        : 'CAMPAIGN_CALL_PROPAGATION_PAUSED',
     resourceType: 'campaign',
     resourceId: campaignId,
     status: 'success',
@@ -5019,7 +5186,7 @@ async function recoverPendingCampaignTerminations({
 async function reconcileStaleAndPendingRecoveries({
   actor = null,
   payload = {},
-  now = new Date(),
+  now = null,
   req = null,
   bridgeService = aiEngineBridgeService,
   systemSweeper = false,
@@ -5031,8 +5198,14 @@ async function reconcileStaleAndPendingRecoveries({
   }
   await ensureTransactionSupportOrThrow();
 
+  const hasExplicitNow = now instanceof Date;
   const recoveryConfig = getTerminationRecoveryConfig();
-  const effectiveNow = typeof _testHooks?.getNow === 'function' ? _testHooks.getNow() : now;
+  const effectiveNow =
+    typeof _testHooks?.getNow === 'function'
+      ? _testHooks.getNow()
+      : hasExplicitNow
+        ? now
+        : new Date();
   const parsedInput = {
     campaignId: payload?.campaignId || undefined,
     limit: Math.min(
@@ -5112,7 +5285,7 @@ async function reconcileStaleAndPendingRecoveries({
     termResults = await flushPendingProviderTerminations({
       terminationTargets: targets,
       bridgeService,
-      now: effectiveNow,
+      ...(hasExplicitNow ? { now } : {}),
       req,
       actor,
       workerId,
@@ -5190,7 +5363,7 @@ async function cancelQueuedCallsForLeadOptOut({
   const result = await CallQueue.updateMany(
     {
       leadId,
-      status: { $in: [...CallQueue.ACTIVE_QUEUE_STATUSES, 'prepared'] },
+      status: { $in: [...CallQueue.ACTIVE_QUEUE_STATUSES] },
     },
     {
       $set: {
@@ -5308,7 +5481,7 @@ async function cancelCallSession({
   actor,
   callSessionId,
   payload = {},
-  now = new Date(),
+  now: rawNow = null,
   req = null,
   bridgeService = aiEngineBridgeService,
   _testHooks = null,
@@ -5325,6 +5498,8 @@ async function cancelCallSession({
   const input = parseOrThrow(cancelCallSessionSchema, payload);
   await ensureTransactionSupportOrThrow();
 
+  const hasExplicitNow = rawNow instanceof Date;
+  const now = hasExplicitNow ? rawNow : new Date();
   const effectiveReason =
     redactPiiFromText(input.reason || 'Call session manually cancelled by Admin.')
       .trim()
@@ -5547,7 +5722,7 @@ async function cancelCallSession({
     await flushPendingProviderTerminations({
       terminationTargets: txResult.terminationTargets,
       bridgeService,
-      now,
+      ...(hasExplicitNow ? { now } : {}),
       req,
       actor,
     });
@@ -5578,12 +5753,14 @@ async function cancelCallSession({
 async function recoverStaleCallsCompat({
   actor,
   payload = {},
-  now = new Date(),
+  now: rawNow = null,
   req = null,
   bridgeService = aiEngineBridgeService,
 } = {}) {
   await assertCanDispatchCalls(actor, { req, action: 'CALL_QUEUE_RECOVER' });
   const input = parseOrThrow(recoverStaleCallsSchema, payload);
+  const hasExplicitNow = rawNow instanceof Date;
+  const now = hasExplicitNow ? rawNow : new Date();
 
   const staleRes = await recoverStaleQueueOperations({
     actor,
@@ -5600,7 +5777,7 @@ async function recoverStaleCallsCompat({
     await flushPendingProviderTerminations({
       terminationTargets: staleRes.pendingTerminationTargets,
       bridgeService,
-      now,
+      ...(hasExplicitNow ? { now } : {}),
       req,
       actor,
     });

@@ -36,6 +36,7 @@ const {
   dispatchNextQueuedCall,
   propagateLeadOptOutInTx,
 } = require('../src/services/callingComplianceService');
+const { processInternalCallEvent } = require('../src/services/telephonyEventService');
 const { createAiEngineBridge } = require('../src/services/aiEngineBridgeService');
 const { runInMongoTransaction } = require('../src/utils/mongoTransaction');
 const { getFreePort, startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
@@ -1442,5 +1443,198 @@ test('Module 7 Stage 2B-B: Async queue dispatch orchestration, idempotency, call
       });
     assert.equal(res.status, 503);
     assert.equal(res.body.code, 'TRANSACTIONS_UNSUPPORTED');
+  });
+
+  await t.test('J. C1 regression: async_webhook early terminal & failure callbacks preserve outcome without 409', async () => {
+    await clearQueuesAndCalls();
+    process.env.INTERNAL_CALL_EVENTS_CALLBACK_URL = callbackEndpointUrl;
+
+    const liveBridge = createAiEngineBridge({
+      baseUrl: `http://127.0.0.1:${fastapiPort}`,
+      secret: TEST_BRIDGE_SECRET,
+      timeoutMs: 10000,
+    });
+
+    // 1) Live Python failure modes firing real async webhooks before Phase 3B finalization
+    const liveModes = [
+      { mode: 'network_error', expectedQueueStatus: 'retry_scheduled', expectedCycle: 2 },
+      { mode: 'provider_timeout', expectedQueueStatus: 'retry_scheduled', expectedCycle: 2 },
+      { mode: 'invalid_number', expectedQueueStatus: 'failed', expectedCycle: 1 },
+    ];
+
+    for (const tc of liveModes) {
+      const fx = await seedStage2BBFixture({ suffix: `c1_live_${tc.mode}` });
+      await enqueueCompliantCall({
+        actor: fx.admin,
+        payload: {
+          campaignId: String(fx.campaign._id),
+          leadId: String(fx.lead._id),
+          agentId: String(fx.agent._id),
+          idempotencyKey: `enq_c1_${tc.mode}_${fx.unique}`,
+        },
+      });
+      const adminToken = await loginBearer(app, fx.admin.email);
+      const dispKey = `disp_c1_${tc.mode}_${fx.unique}`;
+
+      const res1 = await request(app)
+        .post('/api/calls/queue/dispatch-next')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          campaignId: String(fx.campaign._id),
+          workerId: `w-c1-${tc.mode}`,
+          dispatchIdempotencyKey: dispKey,
+          mode: 'simulated_fastapi',
+          dispatchMode: 'async_webhook',
+          simulationFailureMode: tc.mode,
+        });
+      assert.equal(res1.status, 200, `${tc.mode}: expected 200, got ${res1.status} (${JSON.stringify(res1.body)})`);
+      assert.equal(res1.body.acquired, true);
+
+      // Replay returns cached idempotent response cleanly
+      const resReplay = await request(app)
+        .post('/api/calls/queue/dispatch-next')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          campaignId: String(fx.campaign._id),
+          workerId: `w-c1-${tc.mode}`,
+          dispatchIdempotencyKey: dispKey,
+          mode: 'simulated_fastapi',
+          dispatchMode: 'async_webhook',
+          simulationFailureMode: tc.mode,
+        });
+      assert.equal(resReplay.status, 200);
+      assert.equal(resReplay.body.idempotentReplay, true);
+
+      const qAfter = await CallQueue.findById(res1.body.queueItem._id).lean();
+      assert.equal(qAfter.status, tc.expectedQueueStatus);
+      assert.equal(qAfter.logicalAttemptCycle, tc.expectedCycle);
+
+      const attAfter = await CallAttempt.findById(res1.body.callAttempt._id).lean();
+      assert.ok(attAfter.providerCallId);
+      assert.equal(attAfter.providerName, 'simulated_local_adapter');
+
+      const idemStorageKey = require('crypto')
+        .createHash('sha256')
+        .update(`call_dispatch_next:${dispKey}`)
+        .digest('hex');
+      const idemAfter = await OperationIdempotency.findOne({
+        scope: 'call_dispatch_next',
+        idempotencyKey: idemStorageKey,
+      }).lean();
+      assert.equal(idemAfter.status, 'completed');
+    }
+
+    // 2) Concurrent early callbacks delivered right before Phase 3B finalization
+    const concurrentEvents = [
+      { label: 'busy', telephonyState: 'busy', eventType: 'call.busy.simulated', expectedQueue: 'retry_scheduled' },
+      { label: 'no_answer', telephonyState: 'no_answer', eventType: 'call.no_answer.simulated', expectedQueue: 'retry_scheduled' },
+      { label: 'rejected', telephonyState: 'rejected', eventType: 'call.rejected.simulated', expectedQueue: 'failed' },
+      { label: 'mid_call_disconnect', telephonyState: 'interrupted', eventType: 'call.interrupted.simulated', expectedQueue: 'retry_scheduled' },
+    ];
+
+    for (const tc of concurrentEvents) {
+      const fx = await seedStage2BBFixture({ suffix: `c1_conc_${tc.label}` });
+      await enqueueCompliantCall({
+        actor: fx.admin,
+        payload: {
+          campaignId: String(fx.campaign._id),
+          leadId: String(fx.lead._id),
+          agentId: String(fx.agent._id),
+          idempotencyKey: `enq_c1_conc_${tc.label}_${fx.unique}`,
+        },
+      });
+      const lease = await acquireCallQueueLease({
+        actor: fx.admin,
+        payload: { campaignId: String(fx.campaign._id), workerId: `w-conc-${tc.label}` },
+      });
+
+      const prepRes = await prepareCallDispatch({
+        actor: fx.admin,
+        payload: {
+          callQueueId: String(lease.queueItem._id),
+          leaseToken: lease.leaseToken,
+          operationId: lease.operationId,
+          fenceToken: lease.fenceToken,
+          dispatchIdempotencyKey: `disp_c1_conc_${tc.label}_${fx.unique}`,
+          mode: 'simulated_fastapi',
+          dispatchMode: 'async_webhook',
+        },
+        bridgeService: liveBridge,
+        _testHooks: {
+          async beforePostHttpFinalize(ctx) {
+            const sessDoc = await CallSession.findOne({ callQueueId: lease.queueItem._id }).lean();
+            await processInternalCallEvent({
+              payload: {
+                providerName: 'simulated_local_adapter',
+                providerEventId: `evt_conc_${tc.label}_${fx.unique}`,
+                providerCallId:
+                  ctx?.bridgeExecution?.providerCallId ||
+                  sessDoc.providerCallId ||
+                  `sim_conc_${tc.label}_${fx.unique}`,
+                callSessionId: String(sessDoc._id),
+                eventType: tc.eventType,
+                telephonyState: tc.telephonyState,
+                sequenceNumber: 2,
+                eventTimestamp: new Date().toISOString(),
+              },
+            });
+          },
+        },
+      });
+      assert.equal(prepRes.idempotentReplay, false);
+      const qFinal = await CallQueue.findById(lease.queueItem._id).lean();
+      assert.equal(qFinal.status, tc.expectedQueue);
+      assert.ok(prepRes.callAttempt.providerCallId);
+    }
+
+    // 3) Stale lease / recovery advancing recoveryCount during Phase 2 HTTP must STILL fail with 409
+    const fxStale = await seedStage2BBFixture({ suffix: 'c1_stale_rec' });
+    await enqueueCompliantCall({
+      actor: fxStale.admin,
+      payload: {
+        campaignId: String(fxStale.campaign._id),
+        leadId: String(fxStale.lead._id),
+        agentId: String(fxStale.agent._id),
+        idempotencyKey: `enq_c1_stale_${fxStale.unique}`,
+      },
+    });
+    const staleLease = await acquireCallQueueLease({
+      actor: fxStale.admin,
+      payload: { campaignId: String(fxStale.campaign._id), workerId: 'w-c1-stale' },
+    });
+    await assert.rejects(
+      () =>
+        prepareCallDispatch({
+          actor: fxStale.admin,
+          payload: {
+            callQueueId: String(staleLease.queueItem._id),
+            leaseToken: staleLease.leaseToken,
+            operationId: staleLease.operationId,
+            fenceToken: staleLease.fenceToken,
+            dispatchIdempotencyKey: `disp_c1_stale_${fxStale.unique}`,
+            mode: 'simulated_fastapi',
+            dispatchMode: 'async_webhook',
+          },
+          bridgeService: liveBridge,
+          _testHooks: {
+            async beforePostHttpFinalize() {
+              await CallQueue.updateOne(
+                { _id: staleLease.queueItem._id },
+                {
+                  $set: {
+                    status: 'pending',
+                    leaseToken: null,
+                    leaseOwner: null,
+                    leaseExpiresAt: null,
+                    operationId: null,
+                  },
+                  $inc: { fenceToken: 1, recoveryCount: 1 },
+                }
+              );
+            },
+          },
+        }),
+      (err) => err && err.statusCode === 409 && err.code === CALLING_COMPLIANCE_ERRORS.STALE_OR_EXPIRED_LEASE
+    );
   });
 });

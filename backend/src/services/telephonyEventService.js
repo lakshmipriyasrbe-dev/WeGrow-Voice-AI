@@ -201,9 +201,11 @@ async function processInternalCallEvent({
   payload,
   req = null,
   internalAuth = null,
-  now = new Date(),
+  now = null,
   bridgeService,
 } = {}) {
+  const hasExplicitNow = now instanceof Date;
+  const txNow = hasExplicitNow ? now : new Date();
   if (LIVE_CALLING_ENABLED || RECORDING_ENABLED) {
     throw new CallingError('Unsafe live calling or recording runtime flag enabled.', {
       statusCode: 503,
@@ -311,7 +313,7 @@ async function processInternalCallEvent({
               signatureVerified: true,
               processingStatus,
               correlationId,
-              receivedAt: now,
+              receivedAt: txNow,
             },
           ],
           { session }
@@ -379,7 +381,7 @@ async function processInternalCallEvent({
             providerCallId: event.providerCallId || callSession.providerCallId,
             lastWebhookSequence: event.sequenceNumber,
             lastWebhookAt: eventTs,
-            heartbeatAt: now,
+            heartbeatAt: txNow,
             ...(event.engineProcessInstanceId
               ? { engineProcessInstanceId: event.engineProcessInstanceId }
               : {}),
@@ -449,7 +451,7 @@ async function processInternalCallEvent({
           const confirmRes = await confirmProviderTerminationAndReconcileInTx({
             callSessionId: updatedStoppedSession._id,
             reason: effectiveState,
-            now,
+            now: txNow,
             req,
             session,
             incrementTerminationAttempts: false,
@@ -502,7 +504,9 @@ async function processInternalCallEvent({
         const appliedSessionTelephonyState =
           wasInHandover && effectiveState === 'opted_out'
             ? callSession.telephonyState || 'handover'
-            : effectiveState;
+            : wasInHandover && callSession.telephonyState === 'handover'
+              ? 'handover'
+              : effectiveState;
 
         const sessionSet = {
           telephonyProvider: event.providerName,
@@ -510,7 +514,7 @@ async function processInternalCallEvent({
           providerCallId: event.providerCallId || callSession.providerCallId,
           lastWebhookSequence: event.sequenceNumber,
           lastWebhookAt: eventTs,
-          heartbeatAt: now,
+          heartbeatAt: txNow,
           ...(event.engineProcessInstanceId
             ? { engineProcessInstanceId: event.engineProcessInstanceId }
             : {}),
@@ -709,11 +713,18 @@ async function processInternalCallEvent({
               lead.doNotCall !== true &&
               lead.status !== 'opted_out' &&
               lead.consentStatus === 'granted';
+            const sessionInHandover = Boolean(
+              wasInHandover ||
+                callSession.requiresHumanHandover === true ||
+                callSession.conversationStage === 'handover' ||
+                callSession.telephonyState === 'handover'
+            );
 
-            const canRetry = hasAttemptsRemaining && campaignActive && leadPermitted;
+            const canRetry =
+              hasAttemptsRemaining && campaignActive && leadPermitted && !sessionInHandover;
             const nextStatus = canRetry
               ? 'retry_scheduled'
-              : campaign?.status === 'cancelled' || lead?.doNotCall
+              : campaign?.status === 'cancelled' || lead?.doNotCall || sessionInHandover
                 ? 'cancelled'
                 : 'failed';
             const cooldownMs = (callQueue.cooldownMinutes || 60) * 60 * 1000;
@@ -736,10 +747,11 @@ async function processInternalCallEvent({
                   lastFailureCode: failureCode || effectiveState.toUpperCase(),
                   lastFailureReason: reasonSummary,
                   ...(canRetry
-                    ? { nextAttemptAt: new Date(now.getTime() + cooldownMs) }
+                    ? { nextAttemptAt: new Date(txNow.getTime() + cooldownMs) }
                     : {
-                        terminalReason:
-                          nextStatus === 'cancelled'
+                        terminalReason: sessionInHandover
+                          ? 'Closed with human handover preserved.'
+                          : nextStatus === 'cancelled'
                             ? 'Cancelled after call ended due to opt-out or campaign cancellation.'
                             : hasAttemptsRemaining
                               ? `Stopped retries: campaign=${campaign?.status || 'unknown'}`
@@ -748,7 +760,7 @@ async function processInternalCallEvent({
                       }),
                 },
                 $inc: {
-                  logicalAttemptCycle: 1,
+                  ...(canRetry || !sessionInHandover ? { logicalAttemptCycle: 1 } : {}),
                   fenceToken: 1,
                 },
               },
@@ -795,7 +807,7 @@ async function processInternalCallEvent({
         await flushPendingProviderTerminations({
           terminationTargets,
           ...(bridgeService ? { bridgeService } : {}),
-          now,
+          ...(hasExplicitNow ? { now: txNow } : {}),
           req,
         });
       }

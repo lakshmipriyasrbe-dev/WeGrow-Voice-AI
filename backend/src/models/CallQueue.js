@@ -22,6 +22,7 @@ const ACTIVE_QUEUE_STATUSES = Object.freeze([
   'leased',
   'dispatching',
   'retry_scheduled',
+  'prepared',
 ]);
 
 const callQueueSchema = new mongoose.Schema(

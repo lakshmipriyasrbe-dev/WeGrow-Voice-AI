@@ -1281,4 +1281,56 @@ test('Module 7 Stage 2B-D: Termination recovery, claim ownership, restart reconc
       delete process.env.AI_ENGINE_TOPOLOGY_MODE;
     }
   });
+
+  await t.test('8. H4 regression: omitted now uses live wall-clock Date inside flushPendingProviderTerminations', async (tH4) => {
+    await clearAll();
+    delete process.env.AI_ENGINE_TOPOLOGY_MODE;
+    const liveBridge = createAiEngineBridge({
+      baseUrl: `http://127.0.0.1:${fastapiPort}`,
+      secret: TEST_BRIDGE_SECRET,
+      timeoutMs: 10000,
+    });
+
+    const { fx, disp } = await seedPausedPendingTermination({
+      suffix: 'h4_live_clock',
+      bridgeService: liveBridge,
+    });
+    const sessId = disp.callSession._id;
+    const qId = disp.queueItem._id;
+    let httpCalls = 0;
+
+    tH4.mock.timers.enable({ apis: ['Date'], now: fx.now.getTime() });
+    try {
+      const resExpired = await flushPendingProviderTerminations({
+        terminationTargets: [{ callSessionId: String(sessId), reason: 'campaign_paused' }],
+        bridgeService: {
+          async terminateSimulatedCall() {
+            httpCalls += 1;
+            throw new Error('HTTP must NOT be called when live Date detects expired termination claim');
+          },
+        },
+        workerId: 'worker-h4-live-clock',
+        _testHooks: {
+          async afterTerminationClaimAcquired() {
+            tH4.mock.timers.tick(35000);
+          },
+        },
+      });
+      assert.equal(resExpired[0].status, 'skipped_claim_expired_before_http');
+      assert.equal(httpCalls, 0);
+      assert.equal((await CallSession.findById(sessId).lean()).providerTerminationAttempts, 0);
+    } finally {
+      tH4.mock.timers.reset();
+    }
+
+    const resCleared = await flushPendingProviderTerminations({
+      terminationTargets: [{ callSessionId: String(sessId), reason: 'campaign_paused' }],
+      bridgeService: liveBridge,
+      workerId: 'worker-h4-live-clock-2',
+    });
+    assert.equal(resCleared[0].status, 'completed');
+    const qAfter = await CallQueue.findById(qId).lean();
+    assert.equal(qAfter.status, 'retry_scheduled');
+    assert.equal(qAfter.logicalAttemptCycle, 2);
+  });
 });

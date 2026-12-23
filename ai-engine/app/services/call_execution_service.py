@@ -155,6 +155,16 @@ class CallExecutionService:
             legacy_failure_state=legacy_failure_state,
         )
 
+        now = datetime.now(timezone.utc)
+        session_state = {
+            "request": req,
+            "providerCallId": record.providerCallId,
+            "turns": [],
+            "createdAt": now,
+        }
+        async with self._lock:
+            self._sessions[req.callSessionId] = session_state
+
         # Simulate standard ringing / pre-answer failure transitions if initiation didn't already fail.
         if record.lifecycleState == "initiated":
             if req.simulationFailureMode in ("busy", "no_answer", "rejected"):
@@ -176,8 +186,6 @@ class CallExecutionService:
 
             record = await self._telephony.get_call_record(record.providerCallId)
 
-        now = datetime.now(timezone.utc)
-        turns: list[PlaceholderConversationTurn] = []
         if record.lifecycleState == "answered":
             opening = await self._conversation.generate_placeholder_turn(
                 turn_index=1,
@@ -187,17 +195,11 @@ class CallExecutionService:
                 approved_knowledge=req.approvedKnowledge,
                 simulated_input_tag="session_connected",
             )
-            turns.append(opening)
+            async with self._lock:
+                if req.callSessionId in self._sessions:
+                    self._sessions[req.callSessionId]["turns"] = [opening]
 
-        session_state = {
-            "request": req,
-            "providerCallId": record.providerCallId,
-            "turns": turns,
-            "createdAt": now,
-        }
-
-        async with self._lock:
-            self._sessions[req.callSessionId] = session_state
+        return await self._build_response(req.callSessionId)
 
         logger.info(
             "Initialized simulated call session",
@@ -328,6 +330,62 @@ class CallExecutionService:
                             "correlationId": req.correlationId,
                         }
                     )
+
+                if existing["status"] == "partial_post_dial" or (
+                    existing["status"] == "in_progress"
+                    and existing.get("provider_call_id") is not None
+                ):
+                    existing_session_id = existing["call_session_id"]
+                    session_result = await self._build_response(existing_session_id)
+                    if (
+                        req.dispatchMode != "async_webhook"
+                        and req.terminateAfterSimulatedGreeting
+                        and session_result.lifecycleState == "answered"
+                    ):
+                        session_result = await self.terminate_session(
+                            existing_session_id,
+                            TerminateSimulatedSessionRequest(
+                                reason="simulation_completed", failureMode="none"
+                            ),
+                            legacy_failure_state=False,
+                        )
+                    max_seq = (
+                        session_result.telephonyEvents[-1].sequenceNumber
+                        if session_result.telephonyEvents
+                        else 1
+                    )
+                    callback_flag: bool | None = (
+                        True
+                        if (
+                            req.dispatchMode == "async_webhook"
+                            and req.callbackUrl
+                            and self._callback_client is not None
+                        )
+                        else None
+                    )
+                    reused_response = InternalExecutionResultResponse(
+                        idempotencyKey=req.idempotencyKey,
+                        idempotentReplay=True,
+                        existingCallReused=True,
+                        callbackDelivered=callback_flag,
+                        correlationId=req.correlationId,
+                        dispatchMode=req.dispatchMode,
+                        engineProcessInstanceId=self._telephony.engine_process_instance_id,
+                        engineStartedAt=self._telephony.engine_started_at,
+                        sequenceNumber=max_seq,
+                        **session_result.model_dump(),
+                    )
+                    async with self._lock:
+                        self._idempotency[req.idempotencyKey] = {
+                            "status": "completed",
+                            "payload_hash": payload_hash,
+                            "call_session_id": existing_session_id,
+                            "provider_call_id": session_result.providerCallId,
+                            "callback_event": existing.get("callback_event"),
+                            "callback_error": None,
+                            "response": reused_response,
+                        }
+                    return reused_response
 
                 if existing["status"] == "callback_failed":
                     # Preserve and reuse existing provider call/session; NEVER initiate a second call.
@@ -529,15 +587,26 @@ class CallExecutionService:
                     }
 
                 return response
-            except Exception:
+            except Exception as exc:
                 async with self._lock:
                     current = self._idempotency.get(req.idempotencyKey)
-                    if (
-                        not dial_created
-                        and current
-                        and current.get("status") == "in_progress"
-                    ):
-                        self._idempotency.pop(req.idempotencyKey, None)
+                    existing_sess = self._sessions.get(req.callSessionId)
+                    has_created_dial = bool(dial_created or existing_sess is not None)
+                    if current and current.get("status") == "in_progress":
+                        if not has_created_dial:
+                            self._idempotency.pop(req.idempotencyKey, None)
+                        else:
+                            self._idempotency[req.idempotencyKey] = {
+                                **current,
+                                "status": "partial_post_dial",
+                                "provider_call_id": (
+                                    existing_sess.get("providerCallId")
+                                    if existing_sess is not None
+                                    else current.get("provider_call_id")
+                                ),
+                                "callback_error": getattr(exc, "code", type(exc).__name__),
+                                "response": None,
+                            }
                 raise
 
     async def terminate_internal_call(

@@ -1242,3 +1242,127 @@ async def test_repeated_sequential_and_concurrent_termination_idempotency():
             assert len(body["telephonyEvents"]) == initial_events_count + 1
             assert body["telephonyEvents"][-1]["eventId"] == terminal_evt_id
             assert body["telephonyEvents"][-1]["sequenceNumber"] == terminal_seq
+
+
+def test_h7_sync_legacy_and_before_vs_post_dial_idempotency_recovery(monkeypatch):
+    app = make_stage1b_app()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        service = app.state.call_execution_service
+        adapter = app.state.telephony_adapter
+
+        # 1) Failure BEFORE dial is created -> pops in_progress so retry can execute normally (1 dial)
+        before_calls = {"count": 0}
+        orig_outbound = adapter.outbound_dial
+
+        async def fail_once_before_dial(*args, **kwargs):
+            before_calls["count"] += 1
+            if before_calls["count"] == 1:
+                raise RuntimeError("transient before-dial failure")
+            return await orig_outbound(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "outbound_dial", fail_once_before_dial)
+        p1 = build_exec_payload(
+            idempotency_key="h7_before_dial_001",
+            call_session_id="sess_h7_before_001",
+            dispatch_mode="async_webhook",
+        )
+        raw1 = json.dumps(p1).encode("utf-8")
+        r1_fail = client.post(
+            "/internal/v1/calls/execute",
+            content=raw1,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw1, nonce="nonce_h7_test_001"),
+        )
+        assert r1_fail.status_code == 500
+        assert "h7_before_dial_001" not in service._idempotency
+        assert len(adapter._calls) == 0
+
+        r1_ok = client.post(
+            "/internal/v1/calls/execute",
+            content=raw1,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw1, nonce="nonce_h7_test_002"),
+        )
+        assert r1_ok.status_code == 200
+        d1 = r1_ok.json()
+        assert d1["idempotentReplay"] is False
+        assert d1["existingCallReused"] is False
+        assert len(adapter._calls) == 1
+
+        # 2) Failure AFTER initiate_call (during sync_legacy simulate_ringing) -> marked partial_post_dial & never dials twice
+        orig_ring = adapter.simulate_ringing
+        ring_calls = {"count": 0}
+
+        async def fail_after_initiate(*args, **kwargs):
+            ring_calls["count"] += 1
+            if ring_calls["count"] == 1:
+                raise RuntimeError("transient post-dial ringing error")
+            return await orig_ring(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "simulate_ringing", fail_after_initiate)
+        p2 = build_exec_payload(
+            idempotency_key="h7_during_dial_002",
+            call_session_id="sess_h7_during_002",
+            dispatch_mode="sync_legacy",
+        )
+        raw2 = json.dumps(p2).encode("utf-8")
+        r2_fail = client.post(
+            "/internal/v1/calls/execute",
+            content=raw2,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw2, nonce="nonce_h7_test_003"),
+        )
+        assert r2_fail.status_code == 500
+        assert service._idempotency["h7_during_dial_002"]["status"] == "partial_post_dial"
+        assert len(adapter._calls) == 2
+
+        monkeypatch.setattr(adapter, "simulate_ringing", orig_ring)
+        r2_ok = client.post(
+            "/internal/v1/calls/execute",
+            content=raw2,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw2, nonce="nonce_h7_test_004"),
+        )
+        assert r2_ok.status_code == 200
+        d2 = r2_ok.json()
+        assert d2["idempotentReplay"] is True
+        assert d2["existingCallReused"] is True
+        assert len(adapter._calls) == 2
+
+        # 3) sync_legacy failure during terminate_session -> partial_post_dial -> retry completes cleanly once
+        orig_terminate = service.terminate_session
+        term_calls = {"count": 0}
+
+        async def fail_first_sync_terminate(*args, **kwargs):
+            term_calls["count"] += 1
+            if term_calls["count"] == 1:
+                raise RuntimeError("sync_legacy terminate_session interrupted")
+            return await orig_terminate(*args, **kwargs)
+
+        monkeypatch.setattr(service, "terminate_session", fail_first_sync_terminate)
+        p3 = build_exec_payload(
+            idempotency_key="h7_sync_legacy_003",
+            call_session_id="sess_h7_sync_003",
+            dispatch_mode="sync_legacy",
+        )
+        p3["terminateAfterSimulatedGreeting"] = True
+        raw3 = json.dumps(p3).encode("utf-8")
+        r3_fail = client.post(
+            "/internal/v1/calls/execute",
+            content=raw3,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw3, nonce="nonce_h7_test_005"),
+        )
+        assert r3_fail.status_code == 500
+        assert service._idempotency["h7_sync_legacy_003"]["status"] == "partial_post_dial"
+        assert len(adapter._calls) == 3
+
+        monkeypatch.setattr(service, "terminate_session", orig_terminate)
+        r3_ok = client.post(
+            "/internal/v1/calls/execute",
+            content=raw3,
+            headers=sign_internal("POST", "/internal/v1/calls/execute", raw3, nonce="nonce_h7_test_006"),
+        )
+        assert r3_ok.status_code == 200
+        d3 = r3_ok.json()
+        assert d3["idempotentReplay"] is True
+        assert d3["existingCallReused"] is True
+        assert d3["lifecycleState"] == "completed"
+        assert len(adapter._calls) == 3
+        assert service._idempotency["h7_sync_legacy_003"]["status"] == "completed"

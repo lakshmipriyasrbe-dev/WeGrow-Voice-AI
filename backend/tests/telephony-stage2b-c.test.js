@@ -1790,4 +1790,170 @@ test('Module 7 Stage 2B-C: Campaign pause/cancel cross-call propagation, termina
     assert.equal(stCancel.body.code, 'TRANSACTIONS_UNSUPPORTED');
     assert.equal((await Campaign.findById(stFx.campaign._id).lean()).status, 'active');
   });
+
+  await t.test('8. H3 & H5 regression: pause/flush/resume cycle progression & campaign complete propagation', async () => {
+    await clearAll();
+    const liveBridge = createAiEngineBridge({
+      baseUrl: `http://127.0.0.1:${fastapiPort}`,
+      secret: TEST_BRIDGE_SECRET,
+      timeoutMs: 10000,
+    });
+
+    // H3: Dispatch -> Pause -> Flush termination -> Resume -> Cycle 2 dispatches fresh call cleanly
+    const fxH3 = await seedStage2BCFixture({ suffix: 'h3_cycle', leadCount: 1, maxAttempts: 3 });
+    const h3Token = await loginBearer(app, fxH3.admin.email);
+    await enqueueCompliantCall({
+      actor: fxH3.admin,
+      now: fxH3.now,
+      payload: {
+        campaignId: String(fxH3.campaign._id),
+        leadId: String(fxH3.lead._id),
+        agentId: String(fxH3.agent._id),
+        idempotencyKey: `enq_h3_${fxH3.unique}`,
+        cooldownMinutes: 5,
+      },
+    });
+    const dH3First = await dispatchNextQueuedCall({
+      actor: fxH3.admin,
+      now: fxH3.now,
+      payload: {
+        campaignId: String(fxH3.campaign._id),
+        workerId: 'w-h3-1',
+        dispatchIdempotencyKey: `disp_h3_1_${fxH3.unique}`,
+        mode: 'simulated_fastapi',
+      },
+      bridgeService: liveBridge,
+    });
+    assert.equal(dH3First.callAttempt.attemptNumber, 1);
+    assert.match(dH3First.callSession.logicalIdempotencyKey, /:cycle:1$/);
+
+    // Pause then resume
+    const pauseH3Res = await request(app)
+      .post(`/api/campaigns/${fxH3.campaign._id}/pause`)
+      .set('Authorization', `Bearer ${h3Token}`)
+      .send({ reason: 'Mid-attempt pause for H3 check' });
+    assert.equal(pauseH3Res.status, 200);
+
+    const qPausedH3 = await CallQueue.findById(dH3First.queueItem._id).lean();
+    assert.equal(qPausedH3.status, 'retry_scheduled');
+    assert.equal(qPausedH3.logicalAttemptCycle, 2);
+    assert.equal(qPausedH3.pendingExecutionIdempotencyKey, null);
+
+    // Even if a retry_scheduled queue still carried a stale pendingExecutionIdempotencyKey pointing to closed session,
+    // pausing again clears it and keeps logicalAttemptCycle safe
+    await CallQueue.updateOne(
+      { _id: qPausedH3._id },
+      {
+        $set: {
+          activeSessionId: dH3First.callSession._id,
+          pendingExecutionIdempotencyKey: dH3First.callSession.logicalIdempotencyKey,
+        },
+      }
+    );
+    await transitionCampaignLifecycle({
+      campaignId: String(fxH3.campaign._id),
+      allowedFromStatuses: ['paused'],
+      targetStatus: 'active',
+      auditAction: 'CAMPAIGN_RESUMED',
+      actor: fxH3.admin,
+      now: fxH3.now,
+    });
+    await transitionCampaignLifecycle({
+      campaignId: String(fxH3.campaign._id),
+      allowedFromStatuses: ['active'],
+      targetStatus: 'paused',
+      auditAction: 'CAMPAIGN_PAUSED',
+      actor: fxH3.admin,
+      now: fxH3.now,
+      bridgeService: liveBridge,
+    });
+    const qCleanedH3 = await CallQueue.findById(qPausedH3._id).lean();
+    assert.equal(qCleanedH3.pendingExecutionIdempotencyKey, null);
+    assert.equal(qCleanedH3.activeSessionId, null);
+    assert.ok(qCleanedH3.logicalAttemptCycle >= 3);
+
+    await transitionCampaignLifecycle({
+      campaignId: String(fxH3.campaign._id),
+      allowedFromStatuses: ['paused'],
+      targetStatus: 'active',
+      auditAction: 'CAMPAIGN_RESUMED',
+      actor: fxH3.admin,
+      now: fxH3.now,
+    });
+    const dH3Second = await dispatchNextQueuedCall({
+      actor: fxH3.admin,
+      now: new Date(fxH3.now.getTime() + 10 * 60 * 1000),
+      payload: {
+        campaignId: String(fxH3.campaign._id),
+        workerId: 'w-h3-2',
+        dispatchIdempotencyKey: `disp_h3_2_${fxH3.unique}`,
+        mode: 'simulated_fastapi',
+      },
+      bridgeService: liveBridge,
+    });
+    assert.equal(dH3Second.acquired, true);
+    assert.equal(dH3Second.idempotentReplay, false);
+    assert.notEqual(String(dH3Second.callSession._id), String(dH3First.callSession._id));
+    assert.match(dH3Second.callSession.logicalIdempotencyKey, /:cycle:3$/);
+
+    // H5: Completing a campaign closes active calls, flushes provider /terminate & cancels pending queues
+    const fxH5 = await seedStage2BCFixture({ suffix: 'h5_complete', leadCount: 2, maxAttempts: 3 });
+    const h5Token = await loginBearer(app, fxH5.admin.email);
+    const qActiveH5 = (
+      await enqueueCompliantCall({
+        actor: fxH5.admin,
+        now: fxH5.now,
+        payload: {
+          campaignId: String(fxH5.campaign._id),
+          leadId: String(fxH5.leads[0]._id),
+          agentId: String(fxH5.agent._id),
+          idempotencyKey: `enq_h5_0_${fxH5.unique}`,
+        },
+      })
+    ).queueItem;
+    const qPendingH5 = (
+      await enqueueCompliantCall({
+        actor: fxH5.admin,
+        now: fxH5.now,
+        payload: {
+          campaignId: String(fxH5.campaign._id),
+          leadId: String(fxH5.leads[1]._id),
+          agentId: String(fxH5.agent._id),
+          idempotencyKey: `enq_h5_1_${fxH5.unique}`,
+        },
+      })
+    ).queueItem;
+
+    const dispH5 = await dispatchNextQueuedCall({
+      actor: fxH5.admin,
+      now: fxH5.now,
+      payload: {
+        campaignId: String(fxH5.campaign._id),
+        workerId: 'w-h5-1',
+        dispatchIdempotencyKey: `disp_h5_1_${fxH5.unique}`,
+        mode: 'simulated_fastapi',
+      },
+      bridgeService: liveBridge,
+    });
+    assert.equal(String(dispH5.queueItem._id), String(qActiveH5._id));
+
+    const completeRes = await request(app)
+      .post(`/api/campaigns/${fxH5.campaign._id}/complete`)
+      .set('Authorization', `Bearer ${h5Token}`)
+      .send({ reason: 'All seats filled for H5 verification' });
+    assert.equal(completeRes.status, 200);
+    assert.equal(completeRes.body.campaign.status, 'completed');
+    assert.ok(completeRes.body.campaign.completedAt);
+
+    const qActiveAfterH5 = await CallQueue.findById(qActiveH5._id).lean();
+    const qPendingAfterH5 = await CallQueue.findById(qPendingH5._id).lean();
+    const sessAfterH5 = await CallSession.findById(dispH5.callSession._id).lean();
+    assert.equal(qActiveAfterH5.status, 'cancelled');
+    assert.equal(qActiveAfterH5.terminalReason, 'Campaign completed');
+    assert.equal(qPendingAfterH5.status, 'cancelled');
+    assert.equal(qPendingAfterH5.terminalReason, 'Campaign completed');
+    assert.equal(sessAfterH5.status, 'cancelled');
+    assert.equal(sessAfterH5.telephonyState, 'cancelled');
+    assert.equal(sessAfterH5.providerTerminationStatus, 'completed');
+  });
 });

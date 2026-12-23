@@ -437,14 +437,16 @@ async function transitionCampaignLifecycle({
   reason = '',
   actor,
   req,
-  now = new Date(),
+  now = null,
   bridgeService = undefined,
   _testHooks = null,
 }) {
   assertValidObjectId(campaignId, 'campaign ID');
+  const hasExplicitNow = now instanceof Date;
+  const txNow = hasExplicitNow ? now : new Date();
 
-  // Decision Q2 Option A: MongoDB replica-set transaction for campaign pause/cancel propagation only.
-  if (targetStatus === 'paused' || targetStatus === 'cancelled') {
+  // MongoDB replica-set transaction for campaign pause/cancel/completed cross-call propagation.
+  if (targetStatus === 'paused' || targetStatus === 'cancelled' || targetStatus === 'completed') {
     let txResult = null;
     for (let txAttempt = 1; txAttempt <= 6; txAttempt += 1) {
       try {
@@ -460,7 +462,7 @@ async function transitionCampaignLifecycle({
               targetStatus,
               eligibleLeadsCount: null,
               confirmEmpty,
-              now,
+              now: txNow,
             });
             if (!check.valid) {
               throw createHttpError(check.statusCode, check.message, { code: check.code });
@@ -471,9 +473,11 @@ async function transitionCampaignLifecycle({
               updatedBy: actor._id,
             };
             if (targetStatus === 'paused') {
-              timestampUpdates.pausedAt = now;
+              timestampUpdates.pausedAt = txNow;
+            } else if (targetStatus === 'completed') {
+              timestampUpdates.completedAt = txNow;
             } else if (targetStatus === 'cancelled') {
-              timestampUpdates.cancelledAt = now;
+              timestampUpdates.cancelledAt = txNow;
               if (reason) timestampUpdates.cancellationReason = reason;
             }
 
@@ -503,7 +507,7 @@ async function transitionCampaignLifecycle({
               reason,
               actor,
               req,
-              now,
+              now: txNow,
               session,
             });
 
@@ -556,7 +560,7 @@ async function transitionCampaignLifecycle({
       terminationResults = await flushPendingProviderTerminations({
         terminationTargets: propagation.terminationTargets,
         ...(bridgeService ? { bridgeService } : {}),
-        now,
+        ...(hasExplicitNow ? { now: txNow } : {}),
         req,
         actor,
       });
@@ -597,7 +601,7 @@ async function transitionCampaignLifecycle({
     targetStatus,
     eligibleLeadsCount,
     confirmEmpty,
-    now,
+    now: txNow,
   });
 
   if (!check.valid) {
@@ -609,11 +613,11 @@ async function transitionCampaignLifecycle({
     updatedBy: actor._id,
   };
   if (targetStatus === 'active' && existing.status === 'draft') {
-    timestampUpdates.activatedAt = now;
+    timestampUpdates.activatedAt = txNow;
   } else if (targetStatus === 'active' && existing.status === 'paused') {
-    timestampUpdates.resumedAt = now;
+    timestampUpdates.resumedAt = txNow;
   } else if (targetStatus === 'completed') {
-    timestampUpdates.completedAt = now;
+    timestampUpdates.completedAt = txNow;
   }
 
   // Atomic conditional update prevents concurrent lifecycle transition races
