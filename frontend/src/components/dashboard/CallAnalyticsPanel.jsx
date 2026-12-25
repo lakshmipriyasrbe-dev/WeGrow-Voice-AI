@@ -1,5 +1,4 @@
 import AnalyticsSectionCard from './AnalyticsSectionCard';
-import StatusBadge from '../StatusBadge';
 import { formatInteger, formatPercent, formatReportDuration } from '../../services/reportService';
 
 const CALL_SLOTS = [
@@ -11,11 +10,15 @@ const CALL_SLOTS = [
 
 export default function CallAnalyticsPanel({ callAnalytics, isLoading = false }) {
   const isAvailable = Boolean(callAnalytics?.available);
+  const isSimulatedOnly = Boolean(callAnalytics?.isSimulatedOnly);
   const callsByDay = callAnalytics?.callsByDay || [];
   const conn = callAnalytics?.connectionBreakdown || null;
   const outcomes = callAnalytics?.outcomes || [];
-  const totalSessions = outcomes.reduce((sum, item) => sum + (item.count || 0), 0);
-  const maxDayCalls = Math.max(1, ...callsByDay.map((d) => d.totalCalls || 0));
+  const totalSessions = outcomes.reduce((sum, item) => sum + (Number(item?.count) || 0), 0);
+  const maxDayCalls = Math.max(
+    1,
+    ...callsByDay.map((d) => (Number.isFinite(Number(d?.totalCalls)) ? Number(d.totalCalls) : 0))
+  );
 
   return (
     <AnalyticsSectionCard
@@ -23,6 +26,8 @@ export default function CallAnalyticsPanel({ callAnalytics, isLoading = false })
       subtitle="Daily call volume, connection rates, outcomes, and average duration"
       available={isAvailable}
       requiredModule={callAnalytics?.requiredModule || 'Calling & Telephony'}
+      badgeText={isAvailable && isSimulatedOnly ? 'Simulated Only' : ''}
+      badgeVariant={isAvailable && isSimulatedOnly ? 'warning' : ''}
       isLoading={isLoading}
       emptyTitle="Call analytics will appear here once calling is active"
       emptyDescription="Daily volume, connected vs unanswered breakdown, outcomes, and average call duration require real call records from the Calling & Telephony module."
@@ -31,11 +36,10 @@ export default function CallAnalyticsPanel({ callAnalytics, isLoading = false })
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-slate-500">
-              {callAnalytics?.isSimulatedOnly
+              {isSimulatedOnly
                 ? 'Simulated execution data only (not live telephony).'
                 : 'Call execution analytics summary'}
             </span>
-            {callAnalytics?.isSimulatedOnly && <StatusBadge variant="warning">Simulated Only</StatusBadge>}
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

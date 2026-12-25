@@ -914,6 +914,31 @@ test('Module 9 Phase 3B Backend Reports, Exports, Permission Sync & Analytics Ac
     assert.ok(followCsvRes.text.includes('[REDACTED_PHONE]'));
     assert.ok(followCsvRes.text.includes('[REDACTED_EMAIL]'));
 
+    // XLSX calls export neutralizes formula injection payloads & masks phones
+    const xlsxCallsRes = await request(app)
+      .get('/api/reports/export?format=xlsx&type=calls&range=all')
+      .buffer(true)
+      .parse((res, cb) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(xlsxCallsRes.status, 200);
+    const callsWb = new ExcelJS.Workbook();
+    await callsWb.xlsx.load(xlsxCallsRes.body);
+    assert.equal(callsWb.worksheets.length, 1);
+    const callsSheet = callsWb.worksheets[0];
+    const xlsxCellTexts = [];
+    callsSheet.eachRow((row) => {
+      row.eachCell((cell) => {
+        xlsxCellTexts.push(String(cell.value ?? ''));
+      });
+    });
+    assert.ok(xlsxCellTexts.some((val) => val.startsWith("'=CMD")));
+    assert.ok(xlsxCellTexts.some((val) => val.includes('+91XXXXXX4321')));
+    assert.equal(xlsxCellTexts.some((val) => val.includes('9876504321')), false);
+
     // XLSX campaigns export produces valid ExcelJS workbook
     const xlsxRes = await request(app)
       .get('/api/reports/export?format=xlsx&type=campaigns&range=all')
@@ -935,7 +960,7 @@ test('Module 9 Phase 3B Backend Reports, Exports, Permission Sync & Analytics Ac
     assert.equal(wb.worksheets[0].actualRowCount, 3); // 1 header + 2 campaigns
 
     const successAudit = await AuditLog.find({ action: 'REPORT_EXPORTED', status: 'success' }).lean();
-    assert.equal(successAudit.length, 3);
+    assert.equal(successAudit.length, 4);
 
     // Boundary check: expand to exactly 5,000 sessions -> ALLOWED; 5,001 -> HTTP 400 EXPORT_LIMIT_EXCEEDED without success AuditLog
     const existingCount = await CallSession.countDocuments({});
@@ -974,6 +999,44 @@ test('Module 9 Phase 3B Backend Reports, Exports, Permission Sync & Analytics Ac
 
     const afterFailAuditCount = await AuditLog.countDocuments({ action: 'REPORT_EXPORTED' });
     assert.equal(afterFailAuditCount, beforeFailAuditCount);
+
+    // Concurrent-insert TOCTOU overflow guard: even if countDocuments saw <= 5,000 before a 5,001st insert,
+    // both CSV and XLSX cursors apply .limit(MAX_REPORT_EXPORT_ROWS + 1) and reject with 400 EXPORT_LIMIT_EXCEEDED
+    const origCountDocuments = CallSession.countDocuments;
+    const origQueryLimit = mongoose.Query.prototype.limit;
+    const recordedLimits = [];
+    try {
+      CallSession.countDocuments = async () => 5000;
+      mongoose.Query.prototype.limit = function trackedLimit(val) {
+        recordedLimits.push(val);
+        return origQueryLimit.call(this, val);
+      };
+
+      const raceCsvRes = await request(app)
+        .get('/api/reports/export?format=csv&type=calls&range=all')
+        .set('Authorization', `Bearer ${adminToken}`);
+      assert.equal(raceCsvRes.status, 400);
+      assert.equal(raceCsvRes.body.code, 'EXPORT_LIMIT_EXCEEDED');
+
+      const raceXlsxRes = await request(app)
+        .get('/api/reports/export?format=xlsx&type=calls&range=all')
+        .set('Authorization', `Bearer ${adminToken}`);
+      assert.equal(raceXlsxRes.status, 400);
+      assert.equal(raceXlsxRes.body.code, 'EXPORT_LIMIT_EXCEEDED');
+
+      // Also verify campaign export cursor applies .limit(5001)
+      const campXlsxRes = await request(app)
+        .get('/api/reports/export?format=xlsx&type=campaigns&range=all')
+        .set('Authorization', `Bearer ${adminToken}`);
+      assert.equal(campXlsxRes.status, 200);
+      assert.equal(recordedLimits.filter((v) => v === 5001).length, 3);
+
+      const afterRaceFailAuditCount = await AuditLog.countDocuments({ action: 'REPORT_EXPORTED' });
+      assert.equal(afterRaceFailAuditCount, beforeFailAuditCount + 1); // Only the successful 2-row campaigns export logged
+    } finally {
+      CallSession.countDocuments = origCountDocuments;
+      mongoose.Query.prototype.limit = origQueryLimit;
+    }
   });
 
   await t.test('4. Standard Admin report permission synchronization & Staff/restricted isolation', async () => {

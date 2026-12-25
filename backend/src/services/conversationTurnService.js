@@ -1430,8 +1430,19 @@ async function listSessionTurns({ actor, callSessionId, query = {}, req = null }
     .sort({ turnSequence: 1 })
     .limit(parsedQuery.limit);
 
+  const callSessionJson = callSession.toJSON();
+  if (
+    actor.role !== ROLES.ADMIN &&
+    callSessionJson.consentSnapshot &&
+    typeof callSessionJson.consentSnapshot === 'object'
+  ) {
+    callSessionJson.consentSnapshot = {
+      consentStatus: callSessionJson.consentSnapshot.consentStatus || 'unknown',
+    };
+  }
+
   return {
-    callSession: callSession.toJSON(),
+    callSession: callSessionJson,
     turns: turns.map((t) => t.toJSON()),
     pagination: {
       limit: parsedQuery.limit,

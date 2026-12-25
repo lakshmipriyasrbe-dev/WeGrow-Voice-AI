@@ -356,6 +356,20 @@ function buildCampaignExportRow(campaign, membershipMap, callMetricsMap) {
   ];
 }
 
+function buildExportLimitError(matchingRows) {
+  return new CallingError(
+    `Export exceeds maximum limit of ${MAX_REPORT_EXPORT_ROWS} rows (${matchingRows} matched). Narrow your filters and retry.`,
+    {
+      statusCode: 400,
+      code: EXPORT_LIMIT_EXCEEDED,
+      extra: {
+        maxRows: MAX_REPORT_EXPORT_ROWS,
+        matchingRows,
+      },
+    }
+  );
+}
+
 /**
  * Generates bounded CSV/XLSX reports (<= 5,000 rows), preventing formula injection,
  * excluding raw phones/hashes/tokens/transcripts, and recording audit logs on success.
@@ -392,17 +406,7 @@ async function exportReports({ query, actor, req } = {}) {
   }
 
   if (totalMatchingRows > MAX_REPORT_EXPORT_ROWS) {
-    throw new CallingError(
-      `Export exceeds maximum limit of ${MAX_REPORT_EXPORT_ROWS} rows (${totalMatchingRows} matched). Narrow your filters and retry.`,
-      {
-        statusCode: 400,
-        code: EXPORT_LIMIT_EXCEEDED,
-        extra: {
-          maxRows: MAX_REPORT_EXPORT_ROWS,
-          matchingRows: totalMatchingRows,
-        },
-      }
-    );
+    throw buildExportLimitError(totalMatchingRows);
   }
 
   const columns = getExportColumnsForType(query.type);
@@ -430,6 +434,29 @@ async function exportReports({ query, actor, req } = {}) {
 
   let exportedCount = 0;
 
+  async function streamBoundedCursor(cursor, flushBatch) {
+    let batch = [];
+    let seenCount = 0;
+    try {
+      for await (const doc of cursor) {
+        seenCount += 1;
+        if (seenCount > MAX_REPORT_EXPORT_ROWS) {
+          throw buildExportLimitError(seenCount);
+        }
+        batch.push(doc);
+        if (batch.length >= REPORT_EXPORT_BATCH_SIZE) {
+          await flushBatch(batch);
+          batch = [];
+        }
+      }
+      if (batch.length > 0) {
+        await flushBatch(batch);
+      }
+    } finally {
+      await cursor.close().catch(() => {});
+    }
+  }
+
   if (query.type === 'calls' || query.type === 'followups') {
     const activeMatch = query.type === 'calls' ? sessionMatch : followUpMatch;
     const cursor = CallSession.find(activeMatch)
@@ -437,37 +464,26 @@ async function exportReports({ query, actor, req } = {}) {
         '_id campaignId leadId agentId maskedMobile executionMode isSimulated telephonyState status outcome conversationLanguage durationSeconds followUpStatus followUpNotes followUpUpdatedAt requiresHumanHandover handoverReason optOutDetected answeredAt createdAt'
       )
       .sort({ createdAt: -1 })
+      .limit(MAX_REPORT_EXPORT_ROWS + 1)
       .lean()
       .cursor({ batchSize: REPORT_EXPORT_BATCH_SIZE });
 
-    let batch = [];
-    const flushSessionBatch = async () => {
-      if (batch.length === 0) return;
+    await streamBoundedCursor(cursor, async (batch) => {
       const refs = await hydrateBatchReferences(batch);
       for (const session of batch) {
         appendRow(buildSafeSessionExportRow(query.type, session, refs));
         exportedCount += 1;
       }
-      batch = [];
-    };
-
-    for await (const doc of cursor) {
-      batch.push(doc);
-      if (batch.length >= REPORT_EXPORT_BATCH_SIZE) {
-        await flushSessionBatch();
-      }
-    }
-    await flushSessionBatch();
+    });
   } else {
     const cursor = Campaign.find(campaignMatch)
       .select('_id name status language startDateKey endDateKey createdAt')
       .sort({ createdAt: -1 })
+      .limit(MAX_REPORT_EXPORT_ROWS + 1)
       .lean()
       .cursor({ batchSize: REPORT_EXPORT_BATCH_SIZE });
 
-    let batch = [];
-    const flushCampaignBatch = async () => {
-      if (batch.length === 0) return;
+    await streamBoundedCursor(cursor, async (batch) => {
       const ids = batch.map((c) => c._id);
       const [membershipMap, callMetricsMap] = await Promise.all([
         summarizeCampaignsMembership(ids),
@@ -482,16 +498,7 @@ async function exportReports({ query, actor, req } = {}) {
         appendRow(buildCampaignExportRow(campaign, membershipMap, callMetricsMap));
         exportedCount += 1;
       }
-      batch = [];
-    };
-
-    for await (const doc of cursor) {
-      batch.push(doc);
-      if (batch.length >= REPORT_EXPORT_BATCH_SIZE) {
-        await flushCampaignBatch();
-      }
-    }
-    await flushCampaignBatch();
+    });
   }
 
   const dateStamp = getTodayCalendarDateKey(DEFAULT_TIMEZONE);

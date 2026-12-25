@@ -62,22 +62,29 @@ export default function CallsTrendChart({ callsByDay = [], isLoading = false }) 
                   const total = day.totalCalls || 0;
                   const connected = day.connectedCalls || 0;
                   const unanswered = Math.max(0, (day.noAnswerCalls || 0) + (day.failedCalls || 0));
-                  const totalHeight = Math.round((total / maxVal) * (chartHeight - 24));
-                  const connectedHeight = Math.round((connected / maxVal) * (chartHeight - 24));
+                  const rawTotalHeight = Math.round((total / maxVal) * (chartHeight - 24));
+                  const rawConnectedHeight = Math.round((connected / maxVal) * (chartHeight - 24));
+                  const totalHeight = total > 0 ? Math.max(4, rawTotalHeight) : 0;
+                  const connectedHeight = connected > 0 ? Math.max(4, rawConnectedHeight) : 0;
                   const x = leftPad + idx * (barWidth + gap);
                   const totalY = chartHeight - totalHeight;
                   const connectedY = chartHeight - connectedHeight;
+                  const safeDateKey =
+                    typeof day?.dateKey === 'string' && day.dateKey.trim()
+                      ? day.dateKey.trim()
+                      : '';
+                  const dateLabel = safeDateKey.length >= 5 ? safeDateKey.slice(5) : safeDateKey || '—';
 
                   return (
-                    <g key={day.dateKey}>
+                    <g key={safeDateKey || `day-${idx}`}>
                       <title>
-                        {`${day.dateKey}: Total ${formatInteger(total)}, Connected ${formatInteger(connected)}, Unanswered/Failed ${formatInteger(unanswered)}`}
+                        {`${safeDateKey || 'Unknown date'}: Total ${formatInteger(total)}, Connected ${formatInteger(connected)}, Unanswered/Failed ${formatInteger(unanswered)}`}
                       </title>
                       <rect
                         x={x}
                         y={totalY}
                         width={barWidth}
-                        height={Math.max(total > 0 ? 4 : 0, totalHeight)}
+                        height={totalHeight}
                         rx="4"
                         fill="#cbd5e1"
                       />
@@ -85,7 +92,7 @@ export default function CallsTrendChart({ callsByDay = [], isLoading = false }) 
                         x={x + 5}
                         y={connectedY}
                         width={barWidth - 10}
-                        height={Math.max(connected > 0 ? 4 : 0, connectedHeight)}
+                        height={connectedHeight}
                         rx="3"
                         fill="#4f46e5"
                       />
@@ -106,7 +113,7 @@ export default function CallsTrendChart({ callsByDay = [], isLoading = false }) 
                         fontSize="10"
                         fill="#64748b"
                       >
-                        {day.dateKey.slice(5)}
+                        {dateLabel}
                       </text>
                     </g>
                   );

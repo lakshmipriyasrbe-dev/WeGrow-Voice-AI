@@ -50,6 +50,8 @@ export default function ReportsPage() {
   const [exportError, setExportError] = useState('');
 
   const requestSeqRef = useRef(0);
+  const draftFiltersRef = useRef({ ...DEFAULT_REPORT_FILTERS });
+  const appliedFiltersRef = useRef({ ...DEFAULT_REPORT_FILTERS });
 
   // Load real Campaign & Agent filter options once if permitted
   useEffect(() => {
@@ -126,11 +128,13 @@ export default function ReportsPage() {
   }, [canReadReports, appliedFilters, refreshTick]);
 
   const applyIfDifferent = useCallback((nextFilters) => {
-    setAppliedFilters((prev) => {
-      const prevParams = JSON.stringify(buildReportQueryParams(prev));
-      const nextParams = JSON.stringify(buildReportQueryParams(nextFilters));
-      return prevParams === nextParams ? prev : { ...nextFilters };
-    });
+    const prevParams = JSON.stringify(buildReportQueryParams(appliedFiltersRef.current));
+    const nextParams = JSON.stringify(buildReportQueryParams(nextFilters));
+    if (prevParams !== nextParams) {
+      const cloned = { ...nextFilters };
+      appliedFiltersRef.current = cloned;
+      setAppliedFilters(cloned);
+    }
   }, []);
 
   const handleFilterChange = (field, value) => {
@@ -138,61 +142,61 @@ export default function ReportsPage() {
     setExportError('');
     setFilterValidationError('');
 
-    setDraftFilters((prev) => {
-      const next = { ...prev, [field]: value };
+    const next = { ...draftFiltersRef.current, [field]: value };
 
-      if (field === 'range' && value !== 'custom') {
-        next.dateFrom = '';
-        next.dateTo = '';
+    if (field === 'range' && value !== 'custom') {
+      next.dateFrom = '';
+      next.dateTo = '';
+      draftFiltersRef.current = next;
+      setDraftFilters(next);
+      applyIfDifferent(next);
+      return;
+    }
+
+    draftFiltersRef.current = next;
+    setDraftFilters(next);
+
+    if (field === 'range' || field === 'dateFrom' || field === 'dateTo') {
+      return;
+    }
+
+    if (next.range !== 'custom') {
+      applyIfDifferent(next);
+    } else {
+      const validationErr = validateReportFilters(next);
+      if (!validationErr) {
         applyIfDifferent(next);
-        return next;
       }
-
-      if (field === 'range' && value === 'custom') {
-        return next;
-      }
-
-      if (field === 'dateFrom' || field === 'dateTo') {
-        return next;
-      }
-
-      if (next.range !== 'custom') {
-        applyIfDifferent(next);
-      } else {
-        const validationErr = validateReportFilters(next);
-        if (!validationErr) {
-          applyIfDifferent(next);
-        }
-      }
-
-      return next;
-    });
+    }
   };
 
   const handleApplyCustomDates = () => {
-    const err = validateReportFilters(draftFilters);
+    const currentDraft = draftFiltersRef.current;
+    const err = validateReportFilters(currentDraft);
     if (err) {
       setFilterValidationError(err);
       return;
     }
     setFilterValidationError('');
-    applyIfDifferent(draftFilters);
+    applyIfDifferent(currentDraft);
   };
 
   const handleReset = () => {
     setFilterValidationError('');
     setExportSuccess('');
     setExportError('');
-    setDraftFilters({ ...DEFAULT_REPORT_FILTERS });
-    setAppliedFilters((prev) => {
-      const prevParams = JSON.stringify(buildReportQueryParams(prev));
-      const defParams = JSON.stringify(buildReportQueryParams(DEFAULT_REPORT_FILTERS));
-      if (prevParams === defParams) {
-        setRefreshTick((n) => n + 1);
-        return prev;
-      }
-      return { ...DEFAULT_REPORT_FILTERS };
-    });
+    const nextDefault = { ...DEFAULT_REPORT_FILTERS };
+    draftFiltersRef.current = nextDefault;
+    setDraftFilters(nextDefault);
+
+    const prevParams = JSON.stringify(buildReportQueryParams(appliedFiltersRef.current));
+    const defParams = JSON.stringify(buildReportQueryParams(nextDefault));
+    if (prevParams === defParams) {
+      setRefreshTick((n) => n + 1);
+    } else {
+      appliedFiltersRef.current = nextDefault;
+      setAppliedFilters(nextDefault);
+    }
   };
 
   const handleRefresh = () => {

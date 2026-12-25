@@ -1,6 +1,6 @@
 # WeGrow Voice AI — API Documentation
 
-> **Status:** Modules 1–4 & Module 5 Step 3 (Knowledge Management, AI Agent Management, Canonical Audit Authority & Dashboard Integration) Implemented & Verified. Future Calling/Telephony/LLM runtime modules remain planned.
+> **Status:** Modules 1–9 (Authentication, Dashboard, Lead Management, Campaign Management, Knowledge & AI Agent Management, Simulation-Only Speech/Conversation Pipeline, Simulation-Only Telephony Orchestration, Call History UI, and Reports/Analytics & Export API/UI) Implemented & Verified with all nine master safety flags locked `false`.
 
 ## 1. Service Boundaries & Security
 
@@ -9,8 +9,8 @@
   - State-changing browser requests (including `POST /api/auth/login`) validate `Origin` / `Referer` against `CORS_ORIGIN` and verify a **signed, session-bound double-submit CSRF token** (`X-CSRF-Token` bound to `HttpOnly` `wg_csrf_sid` cookie and rotated upon login).
 - **Postman / API Testing (`Authorization: Bearer <token>`):**
   - Send `X-Auth-Client: bearer` on `POST /api/auth/login` (non-browser clients without `Origin`/cookies) to receive a JWT in the JSON response body, then pass `Authorization: Bearer <token>`.
-- **Node.js Backend -> Python FastAPI (`/internal/v1/*`):** Planned for FastAPI module.
-- **Telephony Provider -> Python FastAPI (`/webhooks/telephony/*`):** Planned for Telephony module.
+- **Node.js Backend -> Python FastAPI (`/internal/v1/*`):** Implemented with HMAC-SHA256 + timestamp + nonce replay protection (simulation-only; zero MongoDB access in Python).
+- **Telephony Provider -> Python FastAPI (`/webhooks/telephony/*`):** Implemented for the local simulated telephony adapter only (all external vendor adapters remain disabled fail-closed stubs).
 
 ## 2. Module 1 – Authentication, Users & Audit Logs (Implemented)
 
@@ -34,7 +34,7 @@
 - `GET /api/audit-logs` – Paginated security & admin audit trail with `action`, `status`, `actorEmail`, `resourceType`, and optional `includeNonAuthoritative=true` filters. Resolves Module 5 fenced audit authority against canonical owners and durable `OperationCommitLedger` while preserving legacy Module 1–4 logs (`effectiveAuthority: 'legacy'`)
 
 ### Module 2 – Admin Dashboard (`/api/dashboard` — Admin Role + `dashboard:read` Required)
-- `GET /api/dashboard/overview?range=today|7d|30d|all` – Returns live `teamSummary`, `securitySummary`, sanitized `recentActivities.securityEvents`, live `Lead Management` metrics, live `Campaign Management` metrics, and live `AI Agent Management` metrics (`aiAgentOverview.summary`, `aiAgentOverview.knowledgeSummary`, sanitized `recentActivities.aiAgents`), while unimplemented Calling/Telephony modules return `available: false` and call statistics remain `null`
+- `GET /api/dashboard/overview?range=today|7d|30d|all` – Returns live `teamSummary`, `securitySummary`, sanitized `recentActivities.securityEvents`, live `Lead Management` metrics, live `Campaign Management` metrics, live `AI Agent Management` metrics (`aiAgentOverview.summary`, `aiAgentOverview.knowledgeSummary`, sanitized `recentActivities.aiAgents`), and Module 9-activated `Call Analytics` (`moduleAvailability.calls = true`, `callAnalytics.available = true`, `isSimulatedOnly: true` while safety flags remain `false`)
 
 ### Module 3 – Lead Management (`/api/leads`)
 - `GET /api/leads/template?format=xlsx|csv` (`leads:read`) – Download sample `.xlsx` or `.csv` lead import template (formula-injection protected)
@@ -56,7 +56,7 @@
   - `GET /api/campaigns/staff-options` (`Admin` + `campaigns:create` | `campaigns:update`) – Returns active assignable Staff options.
   - `GET /api/campaigns` (`campaigns:read`) – Paginated campaign list (`search`, `status`, `language`) with live eligibility & consent analytics.
   - `POST /api/campaigns` (`Admin` + `campaigns:create`) – Creates campaign in `status: 'draft'`, normalizing `startDateKey`/`endDateKey` in `callingWindow.timezone` (`Asia/Kolkata` default).
-  - `GET /api/campaigns/:id` (`campaigns:read`) – Campaign details, staff, eligibility/consent analytics, and placeholder `callMetrics` (`available: false`, `null` counts).
+  - `GET /api/campaigns/:id` (`campaigns:read`) – Campaign details, staff, eligibility/consent analytics, and activated `callMetrics` (`available: true`, `isSimulatedOnly: true` while safety flags remain `false`).
   - `PATCH /api/campaigns/:id` (`Admin` + `campaigns:update`) – Updates metadata, schedule, calling window, or `assignedStaff[]` (blocked on `completed`/`cancelled` terminal campaigns and rejects direct `status` changes).
   - `POST /api/campaigns/:id/activate` (`Admin` + `campaigns:update`) – Atomic `draft -> active` transition. Rejects pre-start (`BEFORE_START_DATE`) or post-end (`AFTER_END_DATE`) activation in `callingWindow.timezone`, calculates live eligible count server-side, and requires explicit `{ confirmEmpty: true }` if `eligibleLeads === 0`.
   - `POST /api/campaigns/:id/pause` / `resume` / `complete` / `cancel` (`Admin` + `campaigns:update`) – Atomic conditional lifecycle transitions (`409` on concurrent/invalid state conflicts; `resume` enforces `today <= endDateKey`).
@@ -141,7 +141,7 @@
 
 ### Module 7 – Simulation-Only Telephony Orchestration, Webhooks, History & Follow-Up APIs (`/api/calls`, `/api/internal`, `/internal/v1`, `/webhooks/telephony`)
 
-> **Safety Locks (All `false` / `simulated`):** `LIVE_CALLING_ENABLED=false`, `RECORDING_ENABLED=false`, `STT_ENABLED=false`, `TTS_ENABLED=false`, `LLM_ENABLED=false`, `OPENAI_ENABLED=false`, `SARVAM_ENABLED=false`, `DIRECT_DB_ACCESS_ENABLED=false`, `RUN_OPENAI_MANUAL_TEST=false`, `telephonyProvider="simulated"`. Dashboard `moduleAvailability.calls` and Campaign `callMetrics.available` remain `false` until Module 9.
+> **Safety Locks (All `false` / `simulated`):** `LIVE_CALLING_ENABLED=false`, `RECORDING_ENABLED=false`, `STT_ENABLED=false`, `TTS_ENABLED=false`, `LLM_ENABLED=false`, `OPENAI_ENABLED=false`, `SARVAM_ENABLED=false`, `DIRECT_DB_ACCESS_ENABLED=false`, `RUN_OPENAI_MANUAL_TEST=false`, `telephonyProvider="simulated"`. Dashboard `moduleAvailability.calls` and Campaign `callMetrics.available` are activated for simulation-only analytics in Module 9 (`isSimulatedOnly: true`).
 
 - **Queue & Control Plane Endpoints (`/api/calls` — `Admin` + `calls:dispatch` + CSRF):**
   - `POST /api/calls/queue/enqueue` – Pre-dial Gate #1 compliance validation (granted consent, evidence, DNC check, active Agent/KB snapshots) and idempotent `CallQueue` insertion.
@@ -183,6 +183,6 @@
   - `GET /api/dashboard/overview` now sets `moduleAvailability.calls = true`, activates `callAnalytics`, live KPIs (`totalCalls`, `connectedCalls`, `interestedStudents`, `pendingFollowUps` using identical definitions), privacy-safe `recentActivities.calls`, and campaign queue stats (`completedCalls`, `remainingCalls`, `callStatsAvailable: true`).
   - `GET /api/campaigns` & `GET /api/campaigns/:id` activate `analytics.callMetrics` (`available: true`, `isSimulatedOnly: true`).
 
-## 4. Future Modules (Module 9 Phase 3C & Post-Module-9)
-- **Module 9 Phase 3C Frontend Reports & Charts UI:** Full `/reports` analytics dashboard & visualization panels (`moduleAvailability` live chart rendering).
+## 4. Module 9 Phase 3C Frontend & Future Modules
+- **Module 9 Phase 3C Frontend Reports & Charts UI (Implemented):** Full `/reports` analytics dashboard (`ReportsPage.jsx`), filters, SVG trend/outcome visualizations, campaign & agent comparison tables, follow-up analytics, CSV/XLSX export controls, and live Dashboard/Campaign call analytics activation.
 - **PHP Website Integration (Optional future):** `POST /api/integrations/php-leads`

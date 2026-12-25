@@ -112,7 +112,7 @@ function formatCallSessionSummary({ sessionDoc, campaignDoc = null, leadDoc = nu
     conversationLanguage: plain.conversationLanguage || 'ta-en',
     simulatedTurnCount: plain.simulatedTurnCount ?? 0,
     requiresHumanHandover: Boolean(plain.requiresHumanHandover),
-    handoverReason: plain.handoverReason || '',
+    handoverReason: redactPiiFromText(plain.handoverReason || '').trim(),
     optOutDetected: Boolean(plain.optOutDetected),
     ambiguousRefusalDetected: Boolean(plain.ambiguousRefusalDetected),
     followUpStatus: plain.followUpStatus || 'pending',
@@ -131,12 +131,20 @@ function formatCallSessionSummary({ sessionDoc, campaignDoc = null, leadDoc = nu
   };
 }
 
-function sanitizeAttemptSummary(attemptDoc) {
+function sanitizeAttemptSummary(attemptDoc, { viewerRole = ROLES.STAFF } = {}) {
   const plain = typeof attemptDoc.toJSON === 'function' ? attemptDoc.toJSON() : { ...attemptDoc };
   delete plain.dialedMobileHash;
   if (plain.eligibilityDecision && typeof plain.eligibilityDecision === 'object') {
     plain.eligibilityDecision = { ...plain.eligibilityDecision };
     delete plain.eligibilityDecision.decisionHash;
+  }
+  if (plain.failureReason) {
+    plain.failureReason = redactPiiFromText(plain.failureReason).trim();
+  }
+  if (viewerRole !== ROLES.ADMIN && plain.consentSnapshot && typeof plain.consentSnapshot === 'object') {
+    plain.consentSnapshot = {
+      consentStatus: plain.consentSnapshot.consentStatus || 'unknown',
+    };
   }
   return plain;
 }
@@ -415,7 +423,9 @@ async function getCallSessionDetail({ actor, callSessionId, req = null } = {}) {
     campaign: campaignSummary,
     lead: maskedLeadSummary,
     agent: agentSummary,
-    attempts: attemptDocs.map(sanitizeAttemptSummary),
+    attempts: attemptDocs.map((attemptDoc) =>
+      sanitizeAttemptSummary(attemptDoc, { viewerRole: actor?.role })
+    ),
     turnsCount,
   };
 }

@@ -181,9 +181,10 @@
 - **Activated Dashboard & Campaign Analytics (`dashboardService.js`, `campaignService.js`, `callAnalyticsService.js`):**
   - `GET /api/dashboard/overview` now sets `moduleAvailability.calls = true`, activates `callAnalytics.available = true`, populates live call KPIs (`totalCalls`, `connectedCalls`, `interestedStudents`, `pendingFollowUps`), populates privacy-safe `recentActivities.calls` (masked mobile only, zero transcripts/audio/hashes/tokens), and populates `campaignOverview.items` call stats (`completedCalls`, `remainingCalls`, `callStatsAvailable: true`).
   - `GET /api/campaigns` and `GET /api/campaigns/:id` activate live `analytics.callMetrics` without inflating retry attempts across `CallQueue` and `CallSession`.
-- **View Reports Quick Action (`QuickActionsBar.jsx`, `App.jsx`):**
-  - Added conditional `View Reports` action link (navigating to RBAC-protected `/reports` placeholder) visible exclusively to `admin` users with `reports:read` (hidden from Staff and Admins lacking `reports:read`). Full `/reports` analytics UI & visualizations are deferred to Phase 3C.
-- **Known Limitations (Phase 3B):**
+- **View Reports Quick Action & Module 9 Phase 3C Frontend (`QuickActionsBar.jsx`, `ReportsPage.jsx`, `components/reports/*`, `App.jsx`):**
+  - Added conditional `View Reports` action link (and `/reports` sidebar navigation link) visible exclusively to `admin` users with `reports:read` (hidden from Staff and Admins lacking `reports:read`).
+  - Implemented the full `/reports` Reports & Analytics dashboard (`ReportsPage.jsx`) with date/campaign/agent/simulated-only filters, simulation-only banner, KPI summary grid, daily calls SVG trend chart, outcome & language breakdowns, campaign & agent comparison tables, follow-up analytics, interested students summary, and CSV/XLSX export controls (requiring `reports:export`).
+- **Known Limitations (Module 9):**
   - No `followUpDueAt` or callback SLA overdue calculation exists.
   - No real call latency, token cost, CSAT, agent quality score, or audio recording analytics are supported while safety locks remain `false`.
   - Exports strictly enforce a 5,000-row cap (`400 EXPORT_LIMIT_EXCEEDED`).

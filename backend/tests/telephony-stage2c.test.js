@@ -690,6 +690,28 @@ test('Module 7 Stage 2C: Call history, detail, follow-up, manual cancel, turn fe
     assert.equal(staffNoPermRes.status, 403);
 
     // Detail endpoint contract verification + turnsCount parity + zero leaseToken on /turns
+    // Also verify Admin vs Staff consentSnapshot privacy parity & spaced/hyphenated handoverReason redaction
+    await CallSession.collection.updateOne(
+      { _id: d1.callSession._id },
+      {
+        $set: {
+          handoverReason: 'Call back +91 98765 43210 or 98765-11223 or 9876543210 urgently',
+        },
+      }
+    );
+
+    const adminDetailOk = await request(app)
+      .get(`/api/calls/${d1.callSession._id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(adminDetailOk.status, 200);
+    assert.equal(adminDetailOk.body.attempts.length, 1);
+    assert.equal(adminDetailOk.body.attempts[0].consentSnapshot?.consentStatus, 'granted');
+    assert.equal(Boolean(adminDetailOk.body.attempts[0].consentSnapshot?.consentEvidenceRef), true);
+    assert.equal(Boolean(adminDetailOk.body.attempts[0].consentSnapshot?.consentSource), true);
+    assert.equal(adminDetailOk.body.callSession.handoverReason.includes('98765'), false);
+    assert.equal(adminDetailOk.body.callSession.handoverReason.includes('43210'), false);
+    assert.equal(adminDetailOk.body.callSession.handoverReason.includes('[REDACTED_PHONE]'), true);
+
     const staffDetailOk = await request(app)
       .get(`/api/calls/${d1.callSession._id}`)
       .set('Authorization', `Bearer ${staffToken}`);
@@ -699,16 +721,50 @@ test('Module 7 Stage 2C: Call history, detail, follow-up, manual cancel, turn fe
     assert.equal(staffDetailOk.body.lead.maskedMobile.startsWith('+91XXXXXX'), true);
     assert.equal(staffDetailOk.body.lead.normalizedMobile, undefined);
     assert.equal(staffDetailOk.body.lead.rawMobile, undefined);
+    assert.equal(staffDetailOk.body.lead.consentEvidenceRef, undefined);
     assert.equal(staffDetailOk.body.agent._id, String(fx.agent._id));
     assert.equal(staffDetailOk.body.attempts.length, 1);
     assert.equal(staffDetailOk.body.attempts[0].dialedMobileHash, undefined);
+    assert.equal(staffDetailOk.body.attempts[0].consentSnapshot?.consentStatus, 'granted');
+    assert.equal(staffDetailOk.body.attempts[0].consentSnapshot?.consentEvidenceRef, undefined);
+    assert.equal(staffDetailOk.body.attempts[0].consentSnapshot?.consentSource, undefined);
+    assert.equal(staffDetailOk.body.attempts[0].consentSnapshot?.consentRecordedAt, undefined);
+    assert.equal(staffDetailOk.body.callSession.handoverReason.includes('98765'), false);
+    assert.equal(staffDetailOk.body.callSession.handoverReason.includes('[REDACTED_PHONE]'), true);
     assert.equal(staffDetailOk.body.turnsCount, 2);
+
+    const staffListCheck = await request(app)
+      .get('/api/calls')
+      .set('Authorization', `Bearer ${staffToken}`);
+    assert.equal(staffListCheck.status, 200);
+    const listedD1 = staffListCheck.body.items.find((row) => row._id === String(d1.callSession._id));
+    assert.ok(listedD1);
+    assert.equal(listedD1.consentSnapshot, undefined);
+    assert.equal(listedD1.handoverReason.includes('98765'), false);
+    assert.equal(listedD1.handoverReason.includes('[REDACTED_PHONE]'), true);
+
+    const adminTurnsRes = await request(app)
+      .get(`/api/calls/${d1.callSession._id}/turns`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(adminTurnsRes.status, 200);
+    assert.equal(Boolean(adminTurnsRes.body.callSession.consentSnapshot?.consentEvidenceRef), true);
 
     const turnsRes = await request(app)
       .get(`/api/calls/${d1.callSession._id}/turns`)
       .set('Authorization', `Bearer ${staffToken}`);
     assert.equal(turnsRes.status, 200);
     assert.equal(turnsRes.body.callSession.pendingTurnLeaseToken, undefined);
+    assert.equal(turnsRes.body.callSession.consentSnapshot?.consentStatus, 'granted');
+    assert.equal(turnsRes.body.callSession.consentSnapshot?.consentEvidenceRef, undefined);
+    assert.equal(turnsRes.body.callSession.consentSnapshot?.consentSource, undefined);
+    assert.equal(turnsRes.body.callSession.consentSnapshot?.consentRecordedAt, undefined);
+    assert.equal(turnsRes.body.callSession.handoverReason.includes('98765'), false);
+    assert.equal(turnsRes.body.callSession.handoverReason.includes('[REDACTED_PHONE]'), true);
+
+    await CallSession.collection.updateOne(
+      { _id: d1.callSession._id },
+      { $set: { handoverReason: '' } }
+    );
 
     // Staff detail denied on unassigned campaign
     const staffDetailDenied = await request(app)

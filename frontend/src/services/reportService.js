@@ -129,15 +129,36 @@ export function parseContentDispositionFilename(headerValue, fallbackFilename) {
   if (!headerValue || typeof headerValue !== 'string') {
     return fallbackFilename;
   }
-  const utfMatch = /filename\*=UTF-8''([^;\n]+)/i.exec(headerValue);
-  const plainMatch = /filename="?([^";\n]+)"?/i.exec(headerValue);
-  const rawName = utfMatch?.[1]
-    ? decodeURIComponent(utfMatch[1].trim())
-    : plainMatch?.[1]?.trim();
+  const utfMatch = /filename\*=UTF-8''([^;\r\n]+)/i.exec(headerValue);
+  const plainMatch = /filename="?([^";\r\n]+)"?/i.exec(headerValue);
+
+  let rawName = '';
+  if (utfMatch?.[1]) {
+    const encoded = utfMatch[1].trim();
+    try {
+      rawName = decodeURIComponent(encoded);
+    } catch {
+      rawName = encoded;
+    }
+  } else if (plainMatch?.[1]) {
+    rawName = plainMatch[1].trim();
+  }
 
   if (!rawName) return fallbackFilename;
-  const sanitized = rawName.replace(/[/\\?%*:|"<>]/g, '_').trim();
-  return sanitized || fallbackFilename;
+
+  const withoutControls = Array.from(rawName)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 32 && code !== 127;
+    })
+    .join('');
+
+  const baseName = withoutControls.split(/[/\\]/).filter(Boolean).pop() || '';
+  const sanitized = baseName.replace(/[?%*:|"<>]/g, '_').trim();
+  if (!sanitized || sanitized === '.' || sanitized === '..' || /^\.+$/.test(sanitized)) {
+    return fallbackFilename;
+  }
+  return sanitized;
 }
 
 async function readBlobAsText(blob) {
@@ -182,7 +203,17 @@ export async function extractReportExportError(error) {
     return 'The selected report contains more than 5,000 rows. Please narrow your date range or filters and try again.';
   }
 
-  if (parsedData?.message) {
+  if (Array.isArray(parsedData?.errors) && parsedData.errors.length > 0) {
+    const joined = parsedData.errors
+      .map((entry) => (typeof entry?.message === 'string' ? entry.message.trim() : ''))
+      .filter(Boolean)
+      .join(' ');
+    if (joined) {
+      return joined;
+    }
+  }
+
+  if (typeof parsedData?.message === 'string' && parsedData.message.trim()) {
     return parsedData.message;
   }
 

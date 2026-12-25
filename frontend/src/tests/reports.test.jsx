@@ -1,8 +1,14 @@
+import { StrictMode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import api, { clearCsrfToken } from '../services/api';
+import {
+  extractReportExportError,
+  parseContentDispositionFilename,
+} from '../services/reportService';
+import CallsTrendChart from '../components/reports/CallsTrendChart';
 import { AuthProvider } from '../context/AuthContext';
 import { AppRoutes } from '../App';
 
@@ -605,7 +611,9 @@ describe('Module 9 Phase 3C Reports, Analytics & Export UI Suite', () => {
 
     await screen.findByText('1m 15s');
     expect(screen.getByText('60.0%')).toBeInTheDocument();
-    expect(screen.getByText('Simulated Only')).toBeInTheDocument();
+    const callAnalyticsSection = screen.getByRole('heading', { name: /call analytics/i }).closest('section');
+    expect(within(callAnalyticsSection).getByText('Simulated Only')).toBeInTheDocument();
+    expect(within(callAnalyticsSection).queryByText(/^live$/i)).not.toBeInTheDocument();
 
     // Switch RecentActivities tab to Latest Calls
     await user.click(screen.getByRole('button', { name: /latest calls/i }));
@@ -709,5 +717,106 @@ describe('Module 9 Phase 3C Reports, Analytics & Export UI Suite', () => {
     expect(callSection).toHaveTextContent('Total Calls9');
     expect(callSection).toHaveTextContent('Completed4');
     expect(callSection).toHaveTextContent('Remaining8');
+  });
+
+  it('sanitizes dirty filenames, parses Blob validation errors, fixes SVG trend bar geometry, and drops stale overview responses', async () => {
+    const user = userEvent.setup();
+
+    // 1. Filename sanitization & malformed UTF-8 safety
+    expect(
+      parseContentDispositionFilename(
+        "attachment; filename=\"../../etc/passwd?*:|<>\\evil.csv\"",
+        'fallback.csv'
+      )
+    ).toBe('evil.csv');
+    expect(
+      parseContentDispositionFilename("attachment; filename*=UTF-8''%ZZinvalid", 'fallback.csv')
+    ).toBe('_ZZinvalid');
+    expect(
+      parseContentDispositionFilename('attachment; filename=".."', 'fallback.csv')
+    ).toBe('fallback.csv');
+    expect(
+      parseContentDispositionFilename('attachment; filename="rep\x00\x1fort?.csv"', 'fallback.csv')
+    ).toBe('report_.csv');
+
+    // 2. Blob errors[] validation message extraction
+    const validationErr = new Error('Validation failed');
+    validationErr.response = {
+      status: 400,
+      data: new Blob(
+        [JSON.stringify({ errors: [{ message: 'dateFrom must be earlier than dateTo.' }] })],
+        { type: 'application/json' }
+      ),
+    };
+    expect(await extractReportExportError(validationErr)).toBe(
+      'dateFrom must be earlier than dateTo.'
+    );
+
+    // 3. CallsTrendChart SVG baseline geometry + null dateKey handling
+    const { container, unmount: unmountChart } = render(
+      <CallsTrendChart
+        callsByDay={[
+          { dateKey: '2026-12-23', totalCalls: 1000, connectedCalls: 500, noAnswerCalls: 500, failedCalls: 0 },
+          { dateKey: '2026-12-24', totalCalls: 1, connectedCalls: 1, noAnswerCalls: 0, failedCalls: 0 },
+          { dateKey: null, totalCalls: 0, connectedCalls: 0, noAnswerCalls: 0, failedCalls: 0 },
+        ]}
+      />
+    );
+    const rects = Array.from(container.querySelectorAll('rect'));
+    const smallTotalRect = rects[2]; // 2nd day totalCalls: 1
+    expect(Number(smallTotalRect.getAttribute('height'))).toBe(4);
+    expect(Number(smallTotalRect.getAttribute('y'))).toBe(156); // 160 - 4 === 156, never below baseline
+    expect(screen.getByText('—')).toBeInTheDocument();
+    unmountChart();
+
+    // 4. Stale response rejection + StrictMode-safe filter/reset in ReportsPage
+    const slow7dResolvers = [];
+    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+      if (url === '/auth/me') return { data: { user: FULL_ADMIN_USER } };
+      if (url === '/auth/csrf-token') return { data: { csrfToken: 'csrf-race' } };
+      if (url === '/campaigns') return { data: { items: [] } };
+      if (url === '/agents') return { data: { items: [] } };
+      if (url === '/reports/overview') {
+        if (config?.params?.range === '7d') {
+          return new Promise((resolve) => {
+            slow7dResolvers.push(resolve);
+          });
+        }
+        return {
+          data: buildOverviewData({
+            summary: { ...buildOverviewData().summary, totalCalls: 77 },
+          }),
+        };
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/reports']}>
+          <AuthProvider>
+            <AppRoutes />
+          </AuthProvider>
+        </MemoryRouter>
+      </StrictMode>
+    );
+
+    const rangeSelect = await screen.findByLabelText(/date range/i);
+    await user.selectOptions(rangeSelect, '30d');
+
+    await screen.findByText('Total Calls / Sessions');
+    const kpiSection = screen.getByRole('region', { name: /report key metrics/i });
+    await waitFor(() => expect(kpiSection).toHaveTextContent('77'));
+
+    // Late resolutions from superseded 7d request(s) must NOT overwrite 30d totalCalls (77)
+    for (const resolveSlow7d of slow7dResolvers) {
+      resolveSlow7d({
+        data: buildOverviewData({
+          summary: { ...buildOverviewData().summary, totalCalls: 999 },
+        }),
+      });
+    }
+    await waitFor(() => expect(kpiSection).toHaveTextContent('77'));
+    expect(kpiSection).not.toHaveTextContent('999');
   });
 });

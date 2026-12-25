@@ -5,11 +5,16 @@ export default function AnalyticsSectionCard({
   subtitle,
   available = false,
   requiredModule = 'Upcoming Module',
+  badgeText = '',
+  badgeVariant = '',
   isLoading = false,
   emptyTitle,
   emptyDescription,
   children,
 }) {
+  const resolvedVariant = badgeVariant || (available ? 'success' : 'neutral');
+  const resolvedBadgeText = badgeText || (available ? 'Live' : `Upcoming: ${requiredModule}`);
+
   return (
     <section className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 px-5 py-4">
@@ -17,9 +22,7 @@ export default function AnalyticsSectionCard({
           <h2 className="text-base font-semibold text-slate-900">{title}</h2>
           {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
         </div>
-        <StatusBadge variant={available ? 'success' : 'neutral'}>
-          {available ? 'Live' : `Upcoming: ${requiredModule}`}
-        </StatusBadge>
+        <StatusBadge variant={resolvedVariant}>{resolvedBadgeText}</StatusBadge>
       </div>
 
       <div className="flex-1 p-5">
