@@ -737,13 +737,14 @@ test('Module 7 Stage 2C: Call history, detail, follow-up, manual cancel, turn fe
       .set('Authorization', `Bearer ${adminToken}`);
     assert.equal(badUnknownQuery.status, 400);
 
-    // Dashboard & Campaign call availability remain locked false
+    // Dashboard & Campaign call analytics are active in Module 9 while preserving simulation-only safety
     const dash = await request(app)
       .get('/api/dashboard/overview?range=7d')
       .set('Authorization', `Bearer ${adminToken}`);
     assert.equal(dash.status, 200);
-    assert.equal(dash.body.moduleAvailability.calls, false);
-    assert.equal(dash.body.callAnalytics.available, false);
+    assert.equal(dash.body.moduleAvailability.calls, true);
+    assert.equal(dash.body.callAnalytics.available, true);
+    assert.equal(dash.body.callAnalytics.isSimulatedOnly, true);
   });
 
   await t.test('2. PATCH /api/calls/:id/followup RBAC, CSRF, PII redaction & isolation from Lead/AI eligibility', async () => {

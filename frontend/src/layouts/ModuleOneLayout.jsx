@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
+  BarChart3,
   BookOpen,
   Bot,
   Contact,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { extractApiErrorMessage } from '../services/api';
 import { formatRoleLabel } from '../utils/formatters';
 
 export default function ModuleOneLayout() {
@@ -24,12 +26,15 @@ export default function ModuleOneLayout() {
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
 
   const isAdmin = user?.role === 'admin';
   const permissions = new Set(user?.permissions || []);
   const canReadLeads = permissions.has('leads:read');
   const canImportLeads = isAdmin && permissions.has('leads:import');
   const canReadCampaigns = permissions.has('campaigns:read');
+  const canReadCalls = permissions.has('calls:read');
+  const canReadReports = isAdmin && permissions.has('reports:read');
   const canReadAgents = permissions.has('agents:read');
   const canReadKnowledge = permissions.has('knowledge:read');
 
@@ -39,6 +44,8 @@ export default function ModuleOneLayout() {
     { to: '/leads', label: 'Leads', icon: Contact, show: canReadLeads },
     { to: '/leads/import', label: 'Import Leads', icon: Upload, show: canImportLeads },
     { to: '/campaigns', label: 'Campaigns', icon: Megaphone, show: canReadCampaigns },
+    { to: '/calls', label: 'Call History', icon: PhoneCall, show: canReadCalls },
+    { to: '/reports', label: 'Reports & Analytics', icon: BarChart3, show: canReadReports },
     { to: '/agents', label: 'AI Agents', icon: Bot, show: canReadAgents },
     { to: '/knowledge', label: 'Knowledge Base', icon: BookOpen, show: canReadKnowledge },
     { to: '/users', label: 'User Management', icon: Users, show: isAdmin },
@@ -46,18 +53,25 @@ export default function ModuleOneLayout() {
   ].filter((item) => item.show);
 
   async function handleLogout() {
+    if (isLoggingOut) {
+      return;
+    }
+    setLogoutError('');
     setIsLoggingOut(true);
     try {
       await logout();
+      setMobileMenuOpen(false);
       navigate('/login', { replace: true });
+    } catch (err) {
+      setLogoutError(extractApiErrorMessage(err, 'Unable to sign out. Please try again.'));
     } finally {
       setIsLoggingOut(false);
     }
   }
 
   const sidebarContent = (
-    <div className="flex h-full flex-col bg-slate-900 text-slate-100">
-      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-slate-900 text-slate-100">
+      <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-5 py-4">
         <div className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
             <PhoneCall className="h-5 w-5" />
@@ -77,7 +91,10 @@ export default function ModuleOneLayout() {
         </button>
       </div>
 
-      <nav className="flex-1 space-y-1 px-3 py-4" aria-label="Primary Navigation">
+      <nav
+        className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-3"
+        aria-label="Primary Navigation"
+      >
         {navItems.map((item) => {
           const Icon = item.icon;
           return (
@@ -86,7 +103,7 @@ export default function ModuleOneLayout() {
               to={item.to}
               onClick={() => setMobileMenuOpen(false)}
               className={({ isActive }) =>
-                `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                `flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
                   isActive
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-300 hover:bg-slate-800 hover:text-white'
@@ -100,10 +117,10 @@ export default function ModuleOneLayout() {
         })}
       </nav>
 
-      <div className="border-t border-slate-800 p-4">
+      <div className="shrink-0 border-t border-slate-800 p-4">
         <div className="rounded-lg bg-slate-800/70 p-3">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-indigo-400" />
+            <ShieldCheck className="h-4 w-4 shrink-0 text-indigo-400" />
             <span className="truncate text-sm font-medium text-white">{user?.name}</span>
           </div>
           <p className="mt-0.5 truncate text-xs text-slate-400">{user?.email}</p>
@@ -112,13 +129,22 @@ export default function ModuleOneLayout() {
           </span>
         </div>
 
+        {logoutError && (
+          <div
+            role="alert"
+            className="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/70 px-3 py-2 text-xs text-rose-200"
+          >
+            {logoutError}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={handleLogout}
           disabled={isLoggingOut}
-          className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 hover:text-white disabled:opacity-50"
+          className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:ring-offset-2 focus:ring-offset-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <LogOut className="h-4 w-4" />
+          <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{isLoggingOut ? 'Signing out...' : 'Sign out'}</span>
         </button>
       </div>
@@ -140,7 +166,9 @@ export default function ModuleOneLayout() {
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-50 w-64 max-w-xs">{sidebarContent}</aside>
+          <aside className="relative z-50 flex h-full w-64 max-w-xs flex-col">
+            {sidebarContent}
+          </aside>
         </div>
       )}
 

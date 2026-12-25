@@ -169,3 +169,21 @@
   - **MongoDB:** Replica set (`wegrow_voice_ai_test` for automated tests; `127.0.0.1:27017` default or ephemeral isolated `mongod --replSet` spawned by Step 6D/6E test suites). Standalone deployments fail closed with `503 TRANSACTIONS_UNSUPPORTED`.
   - **Python FastAPI (`ai-engine/`):** Port `8000` (or ephemeral loopback test port), `APP_ENV=test`, `SIMULATION_ENDPOINTS_ENABLED=false`, `INTERNAL_SERVICE_SECRET` (>=32 chars matching Node.js). Run tests with `Set-Location D:\WeGrow-Voice-AI\ai-engine; .\.venv\Scripts\python.exe -m pytest -v`.
   - **Node.js Backend (`backend/`):** Port `5000`, `NODE_ENV=test`, `FASTAPI_BASE_URL`, matching `INTERNAL_SERVICE_SECRET`, `INTERNAL_SPEECH_TURN_TIMEOUT_MS=15000`. Run E2E with `node --test tests/e2e-speech-step6e.test.js` and full sequential regression with `node --test --test-concurrency=1`.
+
+---
+
+## 13. Module 9 Phase 3B – Reports APIs, Permission Sync, Dashboard & Campaign Call Metrics
+
+- **Simulation-Only Notice:** All 9 master safety flags (`live_calling_enabled`, `recording_enabled`, `stt_enabled`, `tts_enabled`, `llm_enabled`, `openai_enabled`, `sarvam_enabled`, `direct_db_access_enabled`, `run_openai_manual_test`) remain `false`; `telephonyProvider` stays `simulated`; Python never accesses MongoDB. All reports and call analytics represent simulation and compliance-dry-run activity only (`isSimulatedOnly: true`).
+- **Standard Admin Permission Sync (`syncStandardAdminReportPermissions`):**
+  - Runs idempotently on bootstrap/seed alongside `syncBootstrapAdminPermissions()`.
+  - Grants `reports:read` and `reports:export` **only** to standard Admin accounts that already hold the full pre-report standard Admin permission baseline (preserving restricted/custom Admins, unrelated custom permissions, and Staff). `STAFF_ASSIGNABLE_PERMISSIONS` continues to exclude both report permissions.
+- **Activated Dashboard & Campaign Analytics (`dashboardService.js`, `campaignService.js`, `callAnalyticsService.js`):**
+  - `GET /api/dashboard/overview` now sets `moduleAvailability.calls = true`, activates `callAnalytics.available = true`, populates live call KPIs (`totalCalls`, `connectedCalls`, `interestedStudents`, `pendingFollowUps`), populates privacy-safe `recentActivities.calls` (masked mobile only, zero transcripts/audio/hashes/tokens), and populates `campaignOverview.items` call stats (`completedCalls`, `remainingCalls`, `callStatsAvailable: true`).
+  - `GET /api/campaigns` and `GET /api/campaigns/:id` activate live `analytics.callMetrics` without inflating retry attempts across `CallQueue` and `CallSession`.
+- **View Reports Quick Action (`QuickActionsBar.jsx`, `App.jsx`):**
+  - Added conditional `View Reports` action link (navigating to RBAC-protected `/reports` placeholder) visible exclusively to `admin` users with `reports:read` (hidden from Staff and Admins lacking `reports:read`). Full `/reports` analytics UI & visualizations are deferred to Phase 3C.
+- **Known Limitations (Phase 3B):**
+  - No `followUpDueAt` or callback SLA overdue calculation exists.
+  - No real call latency, token cost, CSAT, agent quality score, or audio recording analytics are supported while safety locks remain `false`.
+  - Exports strictly enforce a 5,000-row cap (`400 EXPORT_LIMIT_EXCEEDED`).

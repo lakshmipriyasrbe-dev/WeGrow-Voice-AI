@@ -6,6 +6,8 @@ const Lead = require('../models/Lead');
 const User = require('../models/User');
 const { ROLES, PERMISSIONS } = require('../config/permissions');
 const { recordAuditLog } = require('./auditService');
+const { getCampaignCallMetricsMap } = require('./callAnalyticsService');
+const { LIVE_CALLING_ENABLED } = require('../utils/callingCompliance');
 const { isWriteConflictError, runInMongoTransaction } = require('../utils/mongoTransaction');
 const {
   propagateCampaignStopInTx,
@@ -42,13 +44,30 @@ function escapeRegex(value) {
   return String(value).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function buildEmptyCallMetrics() {
+function buildDefaultLiveCallMetrics() {
   return {
-    available: false,
+    available: true,
+    isSimulatedOnly: !LIVE_CALLING_ENABLED,
     requiredModule: 'Calling & Telephony',
-    totalCalls: null,
-    completedCalls: null,
-    remainingCalls: null,
+    totalCalls: 0,
+    completedCalls: 0,
+    remainingCalls: 0,
+    totalQueueItems: 0,
+    failedQueueCalls: 0,
+    cancelledQueueCalls: 0,
+    totalAttempts: 0,
+    connectedCalls: 0,
+    eligibleTelephonySessions: 0,
+    connectionRatePct: 0,
+    dryRunCalls: 0,
+    noAnswerCalls: 0,
+    busyCalls: 0,
+    rejectedCalls: 0,
+    failedOrInterruptedCalls: 0,
+    handoverCount: 0,
+    optOutCount: 0,
+    avgDurationSec: null,
+    durationSampleCount: 0,
   };
 }
 
@@ -110,13 +129,17 @@ async function summarizeCampaignsMembership(campaignIds = []) {
 }
 
 async function getSingleCampaignAnalytics(campaign) {
-  const summaryMap = await summarizeCampaignsMembership([campaign._id]);
+  const [summaryMap, callMetricsMap] = await Promise.all([
+    summarizeCampaignsMembership([campaign._id]),
+    getCampaignCallMetricsMap([campaign._id]),
+  ]);
   const summary = summaryMap.get(String(campaign._id)) || summarizeLeadEligibilityAndConsent([]);
+  const callMetrics = callMetricsMap.get(String(campaign._id)) || buildDefaultLiveCallMetrics();
   return {
     ...summary,
     assignedStaffCount: Array.isArray(campaign.assignedStaff) ? campaign.assignedStaff.length : 0,
     status: campaign.status,
-    callMetrics: buildEmptyCallMetrics(),
+    callMetrics,
   };
 }
 
@@ -223,11 +246,15 @@ async function listCampaigns({ query, actor }) {
   ]);
 
   const campaignIds = campaigns.map((c) => c._id);
-  const summaryMap = await summarizeCampaignsMembership(campaignIds);
+  const [summaryMap, callMetricsMap] = await Promise.all([
+    summarizeCampaignsMembership(campaignIds),
+    getCampaignCallMetricsMap(campaignIds),
+  ]);
 
   const items = campaigns.map((campaign) => {
-    const summary =
-      summaryMap.get(String(campaign._id)) || summarizeLeadEligibilityAndConsent([]);
+    const key = String(campaign._id);
+    const summary = summaryMap.get(key) || summarizeLeadEligibilityAndConsent([]);
+    const callMetrics = callMetricsMap.get(key) || buildDefaultLiveCallMetrics();
     return {
       ...campaign,
       analytics: {
@@ -236,7 +263,7 @@ async function listCampaigns({ query, actor }) {
           ? campaign.assignedStaff.length
           : 0,
         status: campaign.status,
-        callMetrics: buildEmptyCallMetrics(),
+        callMetrics,
       },
     };
   });

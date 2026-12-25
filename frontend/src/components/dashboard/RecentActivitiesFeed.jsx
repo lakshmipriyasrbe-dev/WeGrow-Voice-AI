@@ -6,6 +6,7 @@ import {
   getLanguageLabel,
   getLeadStatusMeta,
   getSourceLabel,
+  getTelephonyStateMeta,
 } from '../../utils/formatters';
 
 const TABS = [
@@ -24,9 +25,11 @@ export default function RecentActivitiesFeed({
   const [activeTab, setActiveTab] = useState('security');
 
   const securityEvents = recentActivities?.securityEvents || [];
+  const callEvents = recentActivities?.calls || [];
   const leadEvents = recentActivities?.leads || [];
   const campaignEvents = recentActivities?.campaigns || [];
   const aiAgentEvents = recentActivities?.aiAgents || [];
+  const callsAvailable = Boolean(moduleAvailability?.calls) || callEvents.length > 0;
   const campaignsAvailable = Boolean(moduleAvailability?.campaigns) || campaignEvents.length > 0;
   const aiAgentsAvailable = Boolean(moduleAvailability?.aiAgents) || aiAgentEvents.length > 0;
 
@@ -102,6 +105,46 @@ export default function RecentActivitiesFeed({
                   </span>
                 </li>
               ))}
+            </ul>
+          )
+        ) : activeTab === 'calls' && callsAvailable ? (
+          callEvents.length === 0 ? (
+            <div className="py-8 text-center">
+              <p className="text-sm font-medium text-slate-700">No call activity in this range</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Simulated call executions and outcomes will appear here automatically.
+              </p>
+            </div>
+          ) : (
+            <ul className="divide-y divide-slate-100">
+              {callEvents.map((call) => {
+                const stateMeta = getTelephonyStateMeta(call.telephonyState);
+                return (
+                  <li
+                    key={call._id}
+                    className="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link
+                          to={`/calls/${call._id}`}
+                          className="text-xs font-semibold text-indigo-700 hover:underline"
+                        >
+                          {call.studentName || 'Unknown Student'}
+                        </Link>
+                        <StatusBadge variant={stateMeta.variant}>{stateMeta.label}</StatusBadge>
+                        {call.isSimulated && <StatusBadge variant="warning">Simulated</StatusBadge>}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {call.campaignName || '—'} • {call.maskedMobile || '—'}
+                      </p>
+                    </div>
+                    <span className="whitespace-nowrap text-xs text-slate-500">
+                      {formatDateTime(call.createdAt)}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           )
         ) : activeTab === 'leads' ? (

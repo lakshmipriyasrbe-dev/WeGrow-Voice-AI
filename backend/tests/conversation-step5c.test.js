@@ -45,6 +45,7 @@ const {
   runInMongoTransaction,
 } = require('../src/utils/mongoTransaction');
 const { processSimulatedTurn } = require('../src/services/conversationTurnService');
+const { startIsolatedMongod } = require('./helpers/isolatedMongoReplicaSet');
 const { hashPassword } = require('../src/utils/password');
 const { signAuthToken } = require('../src/utils/jwt');
 
@@ -155,8 +156,8 @@ async function stopTempFastApiServer(proc) {
   if (proc.exitCode === null) proc.kill('SIGKILL');
 }
 
-async function resetDb() {
-  assertTestDatabase(process.env.MONGODB_TEST_URI);
+async function resetDb(expectedUri = process.env.MONGODB_TEST_URI) {
+  assertTestDatabase(expectedUri);
   await Promise.all([
     ConversationTurn.deleteMany({}),
     CallAttempt.deleteMany({}),
@@ -1379,10 +1380,10 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
     const sessionRenew = await prepareOpenSimulatedSession(fixture);
     const sessionRenewId = String(sessionRenew._id);
 
-    // Part A: Slow Python exceeds initial 120ms lease, but 35ms heartbeat keeps ownership alive
+    // Part A: Slow Python exceeds initial 350ms lease, but 75ms heartbeat keeps ownership alive
     const slowBridge = {
       async processConversationTurn(_sid, payload) {
-        await new Promise((resolve) => setTimeout(resolve, 220));
+        await new Promise((resolve) => setTimeout(resolve, 600));
         return {
           data: {
             correlationId: payload.correlationId,
@@ -1417,7 +1418,7 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
               provider: 'mock',
               model: 'mock-wegrow-step5a-v1',
               usedFallback: false,
-              latencyMs: 220,
+              latencyMs: 600,
               estimatedCostUsd: null,
               estimatedCostInr: null,
             },
@@ -1431,12 +1432,12 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
       callSessionId: sessionRenewId,
       payload: { turnId: 'turn_slow_heartbeat', studentMessage: 'Explain course duration.' },
       bridgeClient: slowBridge,
-      leaseDurationMs: 120,
-      leaseRenewIntervalMs: 35,
+      leaseDurationMs: 350,
+      leaseRenewIntervalMs: 75,
       enableLeaseHeartbeat: true,
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 155));
+    await new Promise((resolve) => setTimeout(resolve, 420));
     await assert.rejects(
       () =>
         processSimulatedTurn({
@@ -1540,16 +1541,21 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
       },
     };
 
+    let partBClock = new Date('2026-06-15T06:00:00.000Z');
+    const getPartBClock = () => partBClock;
+
     const workerAPromise = processSimulatedTurn({
       actor: fixture.admin,
       callSessionId: sessionRaceId,
       payload: { turnId: 'turn_stale_worker_a', studentMessage: 'Message from A' },
       bridgeClient: quickMockBridge,
-      leaseDurationMs: 60,
+      now: getPartBClock,
+      leaseDurationMs: 30000,
       enableLeaseHeartbeat: false,
       _testHooks: {
         async onAfterPythonCall() {
-          await new Promise((resolve) => setTimeout(resolve, 95));
+          // Deterministically expire Worker A's 30s lease after Python returns, before Worker B steals it
+          partBClock = new Date('2026-06-15T06:01:00.000Z');
           workerATakeoverDone();
           await workerACanResume;
         },
@@ -1564,7 +1570,8 @@ test('Module 6 Step 5C Part 3: Lease heartbeat keeps slow execution owned; expir
       callSessionId: sessionRaceId,
       payload: { turnId: 'turn_worker_b_winner', studentMessage: 'Message from B' },
       bridgeClient: quickMockBridge,
-      leaseDurationMs: 5000,
+      now: getPartBClock,
+      leaseDurationMs: 30000,
     });
     assert.equal(workerBResult.assistantTurn.content, 'Response for turn_worker_b_winner');
     assert.equal(workerBResult.callSession.lastTurnId, 'turn_worker_b_winner');
@@ -2367,11 +2374,13 @@ test('Module 6 Step 5C (Real MongoDB Replica-Set Transactions): Atomic fencing p
 
 test('Module 6 Step 5C Mandatory Fail-Closed Tests A & B: Standalone MongoDB rejects with 503 TRANSACTIONS_UNSUPPORTED, skips Python/writes, and ignores requireTransactions:false', async () => {
   await acquireTestDbLock();
+  let standaloneHandle = null;
   try {
-    await connectDB(process.env.MONGODB_TEST_URI);
-    await resetDb();
+    await disconnectDB();
+    standaloneHandle = await startIsolatedMongod({ replicaSet: false });
+    await resetDb(standaloneHandle.directUri);
 
-    // Confirm localhost:27017 test instance is genuinely standalone for this fail-closed proof
+    // Confirm isolated test instance is genuinely standalone for this fail-closed proof
     const probe = await probeMongoTransactionSupport(mongoose.connection);
     assert.equal(probe.supported, false);
     assert.equal(probe.topology, 'standalone');
@@ -2506,7 +2515,11 @@ test('Module 6 Step 5C Mandatory Fail-Closed Tests A & B: Standalone MongoDB rej
     });
     assert.equal(auditCountAfter, auditCountBefore);
   } finally {
-    await disconnectDB();
+    if (standaloneHandle) {
+      await standaloneHandle.stop();
+    } else {
+      await disconnectDB();
+    }
     releaseTestDbLock();
   }
 });
@@ -2591,11 +2604,14 @@ test('Module 6 Step 5C Mandatory Test C: Transaction startup error fails closed 
 
 test('Module 6 Step 5C Mandatory Test E: Health/readiness endpoint accurately distinguishes standalone (Step 5C unavailable) vs replica set (ready) without leaking secrets', async () => {
   await acquireTestDbLock();
+  let standaloneHandle = null;
   try {
     const app = createApp({ enableLoginRateLimit: false });
 
-    // 1. Standalone MongoDB readiness diagnostics
-    await connectDB(process.env.MONGODB_TEST_URI);
+    // 1. Standalone MongoDB readiness diagnostics (topology-isolated)
+    await disconnectDB();
+    standaloneHandle = await startIsolatedMongod({ replicaSet: false });
+    const standalonePort = new URL(standaloneHandle.directUri).port;
     const standaloneProbe = await probeMongoTransactionSupport(mongoose.connection);
     assert.equal(standaloneProbe.supported, false);
     assert.equal(standaloneProbe.topology, 'standalone');
@@ -2619,8 +2635,11 @@ test('Module 6 Step 5C Mandatory Test E: Health/readiness endpoint accurately di
 
     const rawStandaloneBody = JSON.stringify(healthStandalone.body);
     assert.ok(!rawStandaloneBody.includes('mongodb://'));
-    assert.ok(!rawStandaloneBody.includes('27017'));
+    assert.ok(!rawStandaloneBody.includes(standalonePort));
     assert.ok(!rawStandaloneBody.includes('wegrow_voice_ai'));
+
+    await standaloneHandle.stop();
+    standaloneHandle = null;
 
     // 2. Replica-set MongoDB readiness diagnostics
     await connectSharedReplicaSetDb();
@@ -2645,6 +2664,9 @@ test('Module 6 Step 5C Mandatory Test E: Health/readiness endpoint accurately di
     assert.ok(!rawRsBody.includes('mongodb://'));
     assert.ok(!rawRsBody.includes('rsStep5cTest'));
   } finally {
+    if (standaloneHandle) {
+      await standaloneHandle.stop();
+    }
     await disconnectDB();
     releaseTestDbLock();
   }

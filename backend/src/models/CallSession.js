@@ -543,6 +543,7 @@ callSessionSchema.index(
 callSessionSchema.index({ providerCallId: 1 }, { sparse: true });
 callSessionSchema.index({ leadId: 1, createdAt: -1 });
 callSessionSchema.index({ campaignId: 1, createdAt: -1 });
+callSessionSchema.index({ agentId: 1, createdAt: -1 });
 callSessionSchema.index({ status: 1, heartbeatAt: 1 });
 callSessionSchema.index({ createdAt: -1 });
 callSessionSchema.index({ followUpStatus: 1, createdAt: -1 });

@@ -1,25 +1,89 @@
 const { env } = require('../config/env');
 const { connectDB, disconnectDB } = require('../config/db');
-const { ROLES, ALL_PERMISSIONS, getDefaultPermissionsForRole } = require('../config/permissions');
+const { ROLES, PERMISSIONS, ALL_PERMISSIONS, getDefaultPermissionsForRole } = require('../config/permissions');
 const { hashPassword, validatePasswordStrength } = require('./password');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
 
+const REPORT_PERMISSIONS = Object.freeze([
+  PERMISSIONS.REPORTS_READ,
+  PERMISSIONS.REPORTS_EXPORT,
+]);
+
+const STANDARD_PRE_REPORT_ADMIN_PERMISSIONS = Object.freeze(
+  ALL_PERMISSIONS.filter(
+    (perm) => perm !== PERMISSIONS.REPORTS_READ && perm !== PERMISSIONS.REPORTS_EXPORT
+  )
+);
+
+/**
+ * Idempotently adds reports:read and reports:export ONLY to standard Admin accounts
+ * (those holding the full pre-report standard Admin permission set, including dashboard:read
+ * and users:update), preserving restricted/custom Admins, unrelated permissions, and Staff.
+ */
+async function syncStandardAdminReportPermissions({ excludeIds = [] } = {}) {
+  const excludedSet = new Set(excludeIds.map((id) => String(id)));
+  const adminAccounts = await User.find({ role: ROLES.ADMIN });
+  let updatedCount = 0;
+
+  for (const admin of adminAccounts) {
+    if (excludedSet.has(String(admin._id))) {
+      continue;
+    }
+
+    const currentPerms = Array.isArray(admin.permissions) ? admin.permissions : [];
+    const currentSet = new Set(currentPerms);
+    const isStandardAdmin = STANDARD_PRE_REPORT_ADMIN_PERMISSIONS.every((perm) =>
+      currentSet.has(perm)
+    );
+
+    if (!isStandardAdmin) {
+      continue;
+    }
+
+    const missing = REPORT_PERMISSIONS.filter((perm) => !currentSet.has(perm));
+    if (missing.length === 0) {
+      continue;
+    }
+
+    admin.permissions = [...new Set([...currentPerms, ...missing])];
+    await admin.save();
+    updatedCount += 1;
+
+    await AuditLog.create({
+      actorId: admin._id,
+      actorEmail: admin.email,
+      actorRole: admin.role,
+      action: 'ADMIN_REPORT_PERMISSIONS_SYNCED',
+      resourceType: 'user',
+      resourceId: String(admin._id),
+      status: 'success',
+      details: { addedPermissions: missing, syncScope: 'standard_admin_reports' },
+    });
+  }
+
+  return { updatedCount };
+}
+
 /**
  * Ensures primary bootstrap Admin accounts (role: 'admin', createdBy: null)
- * receive newly added module permissions without weakening custom RBAC for other accounts.
+ * receive newly added module permissions and standard Admin accounts receive
+ * report permissions without weakening custom RBAC for restricted or Staff accounts.
  */
 async function syncBootstrapAdminPermissions() {
   const bootstrapAdmins = await User.find({ role: ROLES.ADMIN, createdBy: null });
   let updatedCount = 0;
+  const updatedBootstrapIds = [];
 
   for (const admin of bootstrapAdmins) {
-    const currentSet = new Set(admin.permissions || []);
+    const currentPerms = Array.isArray(admin.permissions) ? admin.permissions : [];
+    const currentSet = new Set(currentPerms);
     const missing = ALL_PERMISSIONS.filter((perm) => !currentSet.has(perm));
     if (missing.length > 0) {
-      admin.permissions = [...new Set([...currentSet, ...ALL_PERMISSIONS])];
+      admin.permissions = [...new Set([...currentPerms, ...ALL_PERMISSIONS])];
       await admin.save();
       updatedCount += 1;
+      updatedBootstrapIds.push(String(admin._id));
 
       await AuditLog.create({
         actorId: admin._id,
@@ -34,7 +98,15 @@ async function syncBootstrapAdminPermissions() {
     }
   }
 
-  return { updatedCount };
+  const reportSync = await syncStandardAdminReportPermissions({
+    excludeIds: updatedBootstrapIds,
+  });
+
+  return {
+    updatedCount: updatedCount + reportSync.updatedCount,
+    bootstrapUpdatedCount: updatedCount,
+    standardReportUpdatedCount: reportSync.updatedCount,
+  };
 }
 
 async function seedInitialAdmin({
@@ -104,4 +176,10 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { seedInitialAdmin, syncBootstrapAdminPermissions };
+module.exports = {
+  seedInitialAdmin,
+  syncBootstrapAdminPermissions,
+  syncStandardAdminReportPermissions,
+  STANDARD_PRE_REPORT_ADMIN_PERMISSIONS,
+  REPORT_PERMISSIONS,
+};

@@ -9,6 +9,9 @@ import LeadsPage from './pages/LeadsPage';
 import LeadImportPage from './pages/LeadImportPage';
 import CampaignsPage from './pages/CampaignsPage';
 import CampaignDetailPage from './pages/CampaignDetailPage';
+import CallsPage from './pages/CallsPage';
+import CallDetailPage from './pages/CallDetailPage';
+import ReportsPage from './pages/ReportsPage';
 import KnowledgePage from './pages/KnowledgePage';
 import KnowledgeSeriesDetailPage from './pages/KnowledgeSeriesDetailPage';
 import AgentsPage from './pages/AgentsPage';
@@ -39,6 +42,12 @@ export function AppRoutes() {
             <Route path="/campaigns/:id" element={<CampaignDetailPage />} />
           </Route>
 
+          {/* Call History (Admin + Staff with calls:read) */}
+          <Route element={<ProtectedRoute requiredPermissions={['calls:read']} />}>
+            <Route path="/calls" element={<CallsPage />} />
+            <Route path="/calls/:callSessionId" element={<CallDetailPage />} />
+          </Route>
+
           {/* Knowledge Base (Admin + Staff with knowledge:read) */}
           <Route element={<ProtectedRoute requiredPermissions={['knowledge:read']} />}>
             <Route path="/knowledge" element={<KnowledgePage />} />
@@ -56,6 +65,9 @@ export function AppRoutes() {
             <Route path="/dashboard" element={<DashboardPage />} />
             <Route element={<ProtectedRoute requiredPermissions={['leads:import']} />}>
               <Route path="/leads/import" element={<LeadImportPage />} />
+            </Route>
+            <Route element={<ProtectedRoute requiredPermissions={['reports:read']} />}>
+              <Route path="/reports" element={<ReportsPage />} />
             </Route>
             <Route path="/users" element={<UsersPage />} />
             <Route path="/audit-logs" element={<AuditLogsPage />} />

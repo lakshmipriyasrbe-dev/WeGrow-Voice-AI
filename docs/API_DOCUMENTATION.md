@@ -157,6 +157,32 @@
   - `POST /api/internal/call-events` (HMAC-SHA256 + `InternalAuthNonce` replay guard; CSRF exempt) – Transactional webhook ingestion with canonical SHA-256 `payloadHash` conflict rejection (`409 WEBHOOK_PAYLOAD_CONFLICT`), post-abort `11000` idempotent replay, monotonic `sequenceNumber`, centralized lead opt-out propagation (`propagateLeadOptOutInTx`), and terminal webhook reconciliation for paused/cancelled sessions.
   - Python `GET /internal/v1/calls/{provider_call_id}/status`, `GET /internal/v1/calls/by-session/{call_session_id}/status`, `POST /internal/v1/calls/{call_session_id}/terminate`, `POST /internal/v1/calls/{call_session_id}/callback`, and `POST /webhooks/telephony/{provider}/events` (simulated adapter local; external vendor adapters remain disabled fail-closed stubs).
 
-## 4. Future Modules (Modules 8–9 & Post-Module-7)
-- **Module 8–9 Reports & Dashboard Activation (Developer B):** `/api/reports/overview`, `/api/reports/export`, `/calls` & `/reports` frontend UIs.
+### Module 9 Phase 3B – Reports, Export & Analytics Activation (`/api/reports`, `/api/dashboard`, `/api/campaigns`)
+
+> **Safety Notice:** All 9 master safety flags remain `false` and telephony remains `simulated` (`isSimulatedOnly: true`). Metrics reflect simulated sessions, compliance dry-runs, and simulated conversation turns only—not live telephony performance, real latency, real API cost, CSAT, or overdue SLA tracking.
+
+- **Standard Admin Permission Sync (`syncStandardAdminReportPermissions`):**
+  - Idempotently adds `reports:read` and `reports:export` only to standard Admin accounts that already hold the full pre-report standard Admin permission baseline (`dashboard:read`, `users:update`, etc.), preserving restricted/custom Admin permission sets, unrelated custom permissions, and Staff (`STAFF_ASSIGNABLE_PERMISSIONS` excludes both report permissions).
+- **`GET /api/reports/overview` (`Admin` + `reports:read`):**
+  - Query filters (strict Zod): `range` (`today` | `7d` | `30d` | `all`, default `7d`), custom `dateFrom` / `dateTo` (`YYYY-MM-DD` interpreted in IST `Asia/Kolkata`, or ISO-8601; conflicting `range` + `dateFrom`/`dateTo` returns `400`), `campaignId` (ObjectId), `agentId` (ObjectId), `includeSimulated` (`true` | `false`, default `true`).
+  - Response: `{ generatedAt, isSimulatedOnly, filters, summary, callsByDay, outcomeBreakdown, languageBreakdown, handoverOptOutStats, followUpBreakdown, campaignComparison, agentComparison }`.
+  - **Key Metric Definitions (`callAnalyticsService.js`):**
+    - **Sessions vs Attempts:** `summary.totalCalls` counts `CallSession` records (including `compliance_dry_run` in audit totals); `summary.totalCallAttempts` counts `CallAttempt` separately.
+    - **Connected & Connection Rate:** Connected iff `telephonyState in ['answered','in_progress','handover','opted_out','completed']` or `answeredAt != null`. `connectionRatePct = (connectedCalls / eligibleTelephonySessions) * 100`, excluding `compliance_dry_run`, `not_applicable`, and blocked pre-telephony sessions from the denominator (returns `0` when denominator is `0`).
+    - **Mutually Exclusive Outcome Buckets:** `connected` takes priority over terminal failure states (`no_answer`, `busy`, `rejected`, `cancelled`, `interrupted`, `failed`, `other_not_applicable`).
+    - **Duration:** `avgDurationSec` and `durationSampleCount` average valid non-null numeric durations from completed/connected `simulated_fastapi` calls only; returns `null` when `durationSampleCount === 0`.
+    - **Interested Students (`distinct_lead`):** Counts distinct `leadId` values whose latest applicable assistant `ConversationTurn.outcomeSummary.interestLevel` (`high` | `medium` | `low` | `none`) is `high` or `medium`, preventing retry inflation.
+    - **Actionable Pending Follow-Ups:** Counts `followUpStatus === 'scheduled'`, plus `followUpStatus === 'pending'` only on connected or `requiresHumanHandover: true` sessions; raw status totals remain available in `followUpBreakdown`. No due-date/SLA metrics exist.
+    - **Language Fallback:** `CallSession.conversationLanguage` (when active turns ran or non-default) → latest `ConversationTurn.language` → `Campaign.language` → stored `CallSession.conversationLanguage` → `'unknown'`.
+    - **Campaign & Agent Comparison:** Uses `CallQueue` (`completed` vs `ACTIVE_QUEUE_STATUSES`), `CallSession`, and `AiAgent` without retry double-counting or fabricated CSAT/quality scores.
+- **`GET /api/reports/export` (`Admin` + `reports:export`):**
+  - Supports `format` (`csv` | `xlsx`, default `csv`), `type` (`calls` | `followups` | `campaigns`, default `calls`), plus the same overview filters.
+  - Enforces a strict **5,000-row cap**: exceeding 5,000 rows returns HTTP `400` (`code: 'EXPORT_LIMIT_EXCEEDED'`) without truncation or success audit logging.
+  - Processes records in 500-row bounded batches, applies `sanitizeCellForExport` formula escaping to all CSV/XLSX cells, exports `maskedMobile` only, redacts PII from free-text notes/reasons, excludes transcripts/audio/hashes/tokens, sets `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and logs `AuditLog` `REPORT_EXPORTED` on success.
+- **Activated Dashboard & Campaign Call Analytics:**
+  - `GET /api/dashboard/overview` now sets `moduleAvailability.calls = true`, activates `callAnalytics`, live KPIs (`totalCalls`, `connectedCalls`, `interestedStudents`, `pendingFollowUps` using identical definitions), privacy-safe `recentActivities.calls`, and campaign queue stats (`completedCalls`, `remainingCalls`, `callStatsAvailable: true`).
+  - `GET /api/campaigns` & `GET /api/campaigns/:id` activate `analytics.callMetrics` (`available: true`, `isSimulatedOnly: true`).
+
+## 4. Future Modules (Module 9 Phase 3C & Post-Module-9)
+- **Module 9 Phase 3C Frontend Reports & Charts UI:** Full `/reports` analytics dashboard & visualization panels (`moduleAvailability` live chart rendering).
 - **PHP Website Integration (Optional future):** `POST /api/integrations/php-leads`

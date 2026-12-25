@@ -124,34 +124,47 @@ export default function CampaignAnalyticsCards({
           </div>
         </section>
 
-        {/* Call Metrics Placeholder */}
-        <section className="flex flex-col justify-between rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4">
+        {/* Call Execution Metrics */}
+        <section className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/60 p-4">
           <div>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <PhoneOff className="h-4 w-4 text-slate-500" />
                 <h3 className="text-sm font-semibold text-slate-900">Call Execution Metrics</h3>
               </div>
-              <StatusBadge variant="neutral">Upcoming</StatusBadge>
+              {analytics?.callMetrics?.available ? (
+                <StatusBadge variant="warning">
+                  {analytics?.callMetrics?.isSimulatedOnly ? 'Simulated' : 'Live'}
+                </StatusBadge>
+              ) : (
+                <StatusBadge variant="neutral">Upcoming</StatusBadge>
+              )}
             </div>
             <p className="mt-2 text-xs text-slate-600">
-              Live call attempts, connected rate, and queue progress will populate once the Calling
-              &amp; Telephony module is implemented.
+              {analytics?.callMetrics?.available
+                ? 'Aggregated simulated execution sessions vs CallQueue completion progress.'
+                : 'Live call attempts, connected rate, and queue progress will populate once the Calling & Telephony module is implemented.'}
             </p>
           </div>
 
           <dl className="mt-4 grid grid-cols-3 gap-2 text-center">
             <div className="rounded-lg border border-slate-200 bg-white p-2">
               <dt className="text-[11px] text-slate-500">Total Calls</dt>
-              <dd className="mt-0.5 text-sm font-semibold text-slate-700">—</dd>
+              <dd className="mt-0.5 text-sm font-semibold text-slate-900">
+                {analytics?.callMetrics?.available ? analytics.callMetrics.totalCalls ?? 0 : '—'}
+              </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-white p-2">
               <dt className="text-[11px] text-slate-500">Completed</dt>
-              <dd className="mt-0.5 text-sm font-semibold text-slate-700">—</dd>
+              <dd className="mt-0.5 text-sm font-semibold text-slate-900">
+                {analytics?.callMetrics?.available ? analytics.callMetrics.completedCalls ?? 0 : '—'}
+              </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-white p-2">
               <dt className="text-[11px] text-slate-500">Remaining</dt>
-              <dd className="mt-0.5 text-sm font-semibold text-slate-700">—</dd>
+              <dd className="mt-0.5 text-sm font-semibold text-slate-900">
+                {analytics?.callMetrics?.available ? analytics.callMetrics.remainingCalls ?? 0 : '—'}
+              </dd>
             </div>
           </dl>
         </section>

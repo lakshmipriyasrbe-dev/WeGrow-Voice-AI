@@ -666,7 +666,7 @@ test('Module 5 Step 3 Backend API Suite (wegrow_voice_ai_test)', async (t) => {
       .set('Authorization', `Bearer ${adminToken}`);
     assert.equal(dashBeforeRecover.status, 200);
     assert.equal(dashBeforeRecover.body.moduleAvailability.aiAgents, true);
-    assert.equal(dashBeforeRecover.body.moduleAvailability.calls, false);
+    assert.equal(dashBeforeRecover.body.moduleAvailability.calls, true);
     assert.equal(dashBeforeRecover.body.aiAgentOverview.summary.unsyncedPending, 1);
 
     // Further mutation rejects safely with 409 PENDING_LEDGER_CHECKPOINT_EXISTS
@@ -745,7 +745,7 @@ test('Module 5 Step 3 Backend API Suite (wegrow_voice_ai_test)', async (t) => {
       leads: true,
       campaigns: true,
       aiAgents: true,
-      calls: false,
+      calls: true,
     });
     assert.equal(dashRes.body.aiAgentOverview.available, true);
     assert.equal(dashRes.body.aiAgentOverview.summary.totalAgents, 1);
@@ -759,9 +759,9 @@ test('Module 5 Step 3 Backend API Suite (wegrow_voice_ai_test)', async (t) => {
       assert.equal(evt.details, undefined);
       assert.equal(evt.ipAddress, undefined);
     }
-    assert.equal(dashRes.body.kpis.totalCalls.available, false);
-    assert.equal(dashRes.body.kpis.totalCalls.value, null);
-    assert.deepEqual(dashRes.body.recentActivities.calls, []);
+    assert.equal(dashRes.body.kpis.totalCalls.available, true);
+    assert.equal(typeof dashRes.body.kpis.totalCalls.value, 'number');
+    assert.ok(Array.isArray(dashRes.body.recentActivities.calls));
 
     // Deactivate and Archive Agent cleanly + verify archived Agent cannot be updated or reactivated
     const deactRes = await request(app)

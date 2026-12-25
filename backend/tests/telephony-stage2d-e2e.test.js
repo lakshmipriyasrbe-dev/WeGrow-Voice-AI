@@ -881,19 +881,21 @@ test('Module 7 Stage 2D: Full cross-stage E2E, barrier concurrency closure, nega
     assert.equal(auditBlob.includes('student2d@example.com'), false);
     assert.equal(auditBlob.includes(TEST_BRIDGE_SECRET), false);
 
-    // Step 14 & 15: Dashboard & Campaign call analytics remain locked false
+    // Step 14 & 15: Dashboard & Campaign call analytics are active in Module 9 (simulation-only)
     const dashRes = await request(app)
       .get('/api/dashboard/overview?range=7d')
       .set('Authorization', `Bearer ${adminToken}`);
     assert.equal(dashRes.status, 200);
-    assert.equal(dashRes.body.moduleAvailability.calls, false);
-    assert.equal(dashRes.body.callAnalytics.available, false);
+    assert.equal(dashRes.body.moduleAvailability.calls, true);
+    assert.equal(dashRes.body.callAnalytics.available, true);
+    assert.equal(dashRes.body.callAnalytics.isSimulatedOnly, true);
 
     const campRes = await request(app)
       .get(`/api/campaigns/${fx.campaignAssigned._id}`)
       .set('Authorization', `Bearer ${adminToken}`);
     assert.equal(campRes.status, 200);
-    assert.equal(campRes.body.analytics.callMetrics.available, false);
+    assert.equal(campRes.body.analytics.callMetrics.available, true);
+    assert.equal(campRes.body.analytics.callMetrics.isSimulatedOnly, true);
   });
 
   await t.test('2. Stage 2B-D deterministic barrier closure: Delayed HTTP 5xx race & expired-claim TX abort race', async () => {

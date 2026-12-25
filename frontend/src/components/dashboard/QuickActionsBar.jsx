@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  BarChart3,
   Bot,
   FileText,
   Info,
@@ -35,6 +36,7 @@ const UPCOMING_ACTIONS = [
     label: 'View Call Logs',
     description: 'Inspect call outcomes & transcripts',
     moduleName: 'Calling & Call History module',
+    to: '/calls',
     icon: PhoneCall,
   },
   {
@@ -53,9 +55,11 @@ export default function QuickActionsBar({ moduleAvailability = {} }) {
   const userPermissions = new Set(user?.permissions || []);
   const canImportLeads = user?.role === 'admin' && userPermissions.has('leads:import');
   const canCreateCampaign = user?.role === 'admin' && userPermissions.has('campaigns:create');
+  const canReadCalls = userPermissions.has('calls:read');
   const canManageAgents =
     user?.role === 'admin' &&
     (userPermissions.has('agents:read') || userPermissions.has('agents:create'));
+  const canViewReports = user?.role === 'admin' && userPermissions.has('reports:read');
 
   return (
     <section aria-label="Quick Actions" className="space-y-3">
@@ -64,6 +68,15 @@ export default function QuickActionsBar({ moduleAvailability = {} }) {
           Quick Actions
         </h2>
         <div className="flex items-center gap-2">
+          {canViewReports && (
+            <Link
+              to="/reports"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70"
+            >
+              <BarChart3 className="h-3.5 w-3.5 text-indigo-600" />
+              View Reports
+            </Link>
+          )}
           <Link
             to="/users"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -109,7 +122,7 @@ export default function QuickActionsBar({ moduleAvailability = {} }) {
             (action.key === 'create-campaign' &&
               moduleAvailability.campaigns &&
               canCreateCampaign) ||
-            (action.key === 'view-call-logs' && moduleAvailability.calls) ||
+            (action.key === 'view-call-logs' && canReadCalls) ||
             (action.key === 'manage-ai-agent' && moduleAvailability.aiAgents && canManageAgents);
 
           if (isReady && action.to) {

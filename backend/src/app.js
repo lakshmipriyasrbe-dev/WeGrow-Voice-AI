@@ -17,6 +17,7 @@ const campaignRoutes = require('./routes/campaignRoutes');
 const knowledgeRoutes = require('./routes/knowledgeRoutes');
 const agentRoutes = require('./routes/agentRoutes');
 const callingRoutes = require('./routes/callingRoutes');
+const reportRoutes = require('./routes/reportRoutes');
 const internalRoutes = require('./routes/internalRoutes');
 
 function createApp({ enableLoginRateLimit = true } = {}) {
@@ -75,6 +76,7 @@ function createApp({ enableLoginRateLimit = true } = {}) {
   app.use('/api/knowledge', knowledgeRoutes);
   app.use('/api/agents', agentRoutes);
   app.use('/api/calls', callingRoutes);
+  app.use('/api/reports', reportRoutes);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
