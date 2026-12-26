@@ -22,6 +22,10 @@ const RevokedToken = require('../src/models/RevokedToken');
 const AuditLog = require('../src/models/AuditLog');
 const Campaign = require('../src/models/Campaign');
 const CampaignLead = require('../src/models/CampaignLead');
+const CallSession = require('../src/models/CallSession');
+const CallAttempt = require('../src/models/CallAttempt');
+const CallQueue = require('../src/models/CallQueue');
+const ConversationTurn = require('../src/models/ConversationTurn');
 
 const LOCK_FILE = path.join(os.tmpdir(), 'wegrow_voice_ai_test_db.lock');
 
@@ -63,6 +67,10 @@ async function clearTestCollections() {
     AuditLog.deleteMany({}),
     Campaign.deleteMany({}),
     CampaignLead.deleteMany({}),
+    CallSession.deleteMany({}),
+    CallAttempt.deleteMany({}),
+    CallQueue.deleteMany({}),
+    ConversationTurn.deleteMany({}),
   ]);
 }
 
@@ -266,13 +274,13 @@ test('Module 2 Dashboard Backend API Suite (wegrow_voice_ai_test)', async (t) =>
       assert.equal(event.actorId, undefined);
     }
 
-    // 9. Active modules (auth, leads, campaigns, aiAgents) vs unimplemented modules (calls)
+    // 9. Active modules (auth, leads, campaigns, aiAgents, calls) and live zero-state call metrics
     assert.deepEqual(body.moduleAvailability, {
       auth: true,
       leads: true,
       campaigns: true,
       aiAgents: true,
-      calls: false,
+      calls: true,
     });
 
     assert.equal(body.kpis.totalLeads.available, true);
@@ -286,15 +294,23 @@ test('Module 2 Dashboard Backend API Suite (wegrow_voice_ai_test)', async (t) =>
       'interestedStudents',
       'pendingFollowUps',
     ]) {
-      assert.equal(body.kpis[kpiKey].available, false);
-      assert.equal(body.kpis[kpiKey].value, null);
+      assert.equal(body.kpis[kpiKey].available, true);
+      assert.equal(body.kpis[kpiKey].value, 0);
     }
 
-    // 10. No fake statistics or dummy records returned for unimplemented modules
-    assert.equal(body.callAnalytics.available, false);
+    // 10. Real zero-state call analytics returned cleanly without fake sample records
+    assert.equal(body.callAnalytics.available, true);
+    assert.equal(body.callAnalytics.isSimulatedOnly, true);
     assert.deepEqual(body.callAnalytics.callsByDay, []);
-    assert.equal(body.callAnalytics.connectionBreakdown, null);
-    assert.deepEqual(body.callAnalytics.outcomes, []);
+    assert.deepEqual(body.callAnalytics.connectionBreakdown, {
+      connected: 0,
+      unansweredOrFailed: 0,
+      dryRunExcluded: 0,
+      eligibleTelephonySessions: 0,
+      connectionRatePct: 0,
+    });
+    assert.ok(Array.isArray(body.callAnalytics.outcomes));
+    assert.equal(body.callAnalytics.outcomes.length, 8);
     assert.equal(body.callAnalytics.avgDurationSec, null);
 
     assert.equal(body.leadAnalytics.available, true);

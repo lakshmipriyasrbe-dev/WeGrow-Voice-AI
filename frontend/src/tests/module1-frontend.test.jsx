@@ -364,4 +364,92 @@ describe('Module 1 Frontend Authentication, RBAC, Users, and Audit Logs', () => 
       });
     });
   });
+
+  it('keeps Admin Sign out pinned in a scrollable sidebar and supports Staff Sign out and error recovery', async () => {
+    const user = userEvent.setup();
+    const FULL_ADMIN = {
+      ...ADMIN_USER,
+      permissions: [
+        'dashboard:read',
+        'leads:read',
+        'leads:import',
+        'campaigns:read',
+        'calls:read',
+        'reports:read',
+        'agents:read',
+        'knowledge:read',
+        'users:read',
+        'audit_logs:read',
+      ],
+    };
+
+    let currentSessionUser = FULL_ADMIN;
+    let csrfCalls = 0;
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/auth/me') {
+        if (!currentSessionUser) {
+          const err = new Error('Unauthorized');
+          err.response = { status: 401, data: { message: 'Authentication required.' } };
+          throw err;
+        }
+        return { data: { user: currentSessionUser } };
+      }
+      if (url === '/auth/csrf-token') {
+        csrfCalls += 1;
+        return { data: { csrfToken: `csrf-token-${csrfCalls}` } };
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    let failNextLogout = true;
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/auth/logout') {
+        if (failNextLogout) {
+          const err = new Error('Server error');
+          err.response = { status: 500, data: { message: 'Logout service temporarily unavailable.' } };
+          throw err;
+        }
+        currentSessionUser = null;
+        return { data: { message: 'Logged out successfully.' } };
+      }
+      throw new Error(`Unexpected POST ${url}`);
+    });
+
+    // 1. Admin with all 11 navigation links has scrollable nav + pinned Sign out footer
+    const { unmount } = renderAt('/home');
+    expect(await screen.findByText(/welcome, wegrow admin/i)).toBeInTheDocument();
+
+    const adminNav = screen.getByRole('navigation', { name: /primary navigation/i });
+    expect(adminNav.className).toContain('overflow-y-auto');
+    expect(adminNav.className).toContain('min-h-0');
+
+    const adminSignOutBtn = screen.getByRole('button', { name: /sign out/i });
+    expect(adminSignOutBtn).toBeVisible();
+    expect(adminSignOutBtn.parentElement?.className).toContain('shrink-0');
+
+    // Failed backend logout keeps Admin authenticated and displays alert instead of redirecting
+    await user.click(adminSignOutBtn);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Logout service temporarily unavailable.'
+    );
+    expect(screen.getByText(/welcome, wegrow admin/i)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /sign in/i })).not.toBeInTheDocument();
+    expect(getCsrfTokenValue()).toBe('csrf-token-1');
+
+    // Retrying after recovery completes logout cleanly
+    failNextLogout = false;
+    await user.click(screen.getByRole('button', { name: /sign out/i }));
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledWith('/auth/logout');
+    unmount();
+
+    // 2. Staff user can sign out cleanly from the sidebar
+    currentSessionUser = STAFF_USER;
+    renderAt('/home');
+    expect(await screen.findByText(/welcome, priya staff/i)).toBeInTheDocument();
+    const staffSignOutBtn = screen.getByRole('button', { name: /sign out/i });
+    await user.click(staffSignOutBtn);
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
 });

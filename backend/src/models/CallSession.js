@@ -498,6 +498,12 @@ const callSessionSchema = new mongoose.Schema(
         delete ret.dispatchRequestHash;
         delete ret.pendingTurnLeaseToken;
         delete ret.terminationClaimToken;
+        if (ret.handoverReason) {
+          ret.handoverReason = redactPiiFromText(ret.handoverReason).trim();
+        }
+        if (ret.followUpNotes) {
+          ret.followUpNotes = redactPiiFromText(ret.followUpNotes).trim();
+        }
         return ret;
       },
     },
@@ -508,6 +514,9 @@ callSessionSchema.pre('validate', function enforceSessionInvariants(next) {
   try {
     if (this.followUpNotes) {
       this.followUpNotes = redactPiiFromText(this.followUpNotes).trim().slice(0, 600);
+    }
+    if (this.handoverReason) {
+      this.handoverReason = redactPiiFromText(this.handoverReason).trim().slice(0, 300);
     }
     if (this.terminalReason) {
       this.terminalReason = redactPiiFromText(this.terminalReason).trim().slice(0, 300);
@@ -543,6 +552,7 @@ callSessionSchema.index(
 callSessionSchema.index({ providerCallId: 1 }, { sparse: true });
 callSessionSchema.index({ leadId: 1, createdAt: -1 });
 callSessionSchema.index({ campaignId: 1, createdAt: -1 });
+callSessionSchema.index({ agentId: 1, createdAt: -1 });
 callSessionSchema.index({ status: 1, heartbeatAt: 1 });
 callSessionSchema.index({ createdAt: -1 });
 callSessionSchema.index({ followUpStatus: 1, createdAt: -1 });

@@ -896,7 +896,7 @@ test('Module 4 Campaign Management Backend API Suite (wegrow_voice_ai_test)', as
 
     const body = dashRes.body;
     assert.equal(body.moduleAvailability.campaigns, true);
-    assert.equal(body.moduleAvailability.calls, false);
+    assert.equal(body.moduleAvailability.calls, true);
     assert.equal(body.moduleAvailability.aiAgents, true);
     assert.equal(body.campaignOverview.available, true);
     assert.ok(body.campaignOverview.summary.totalCampaigns >= 5);
@@ -907,9 +907,9 @@ test('Module 4 Campaign Management Backend API Suite (wegrow_voice_ai_test)', as
     assert.ok(body.campaignOverview.items.length >= 5);
 
     for (const item of body.campaignOverview.items) {
-      assert.equal(item.completedCalls, null);
-      assert.equal(item.remainingCalls, null);
-      assert.equal(item.callStatsAvailable, false);
+      assert.equal(typeof item.completedCalls, 'number');
+      assert.equal(typeof item.remainingCalls, 'number');
+      assert.equal(item.callStatsAvailable, true);
     }
 
     assert.ok(Array.isArray(body.recentActivities.campaigns));
@@ -921,7 +921,7 @@ test('Module 4 Campaign Management Backend API Suite (wegrow_voice_ai_test)', as
 
     // Lead and call metrics invariants
     assert.equal(body.kpis.totalLeads.available, true);
-    assert.equal(body.kpis.totalCalls.available, false);
-    assert.equal(body.kpis.totalCalls.value, null);
+    assert.equal(body.kpis.totalCalls.available, true);
+    assert.equal(typeof body.kpis.totalCalls.value, 'number');
   });
 });

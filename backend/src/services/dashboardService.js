@@ -2,6 +2,7 @@ const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
 const Lead = require('../models/Lead');
 const Campaign = require('../models/Campaign');
+const CallSession = require('../models/CallSession');
 const AiAgent = require('../models/AiAgent');
 const KnowledgeSeries = require('../models/KnowledgeSeries');
 const KnowledgeBase = require('../models/KnowledgeBase');
@@ -9,21 +10,16 @@ const OperationCommitLedger = require('../models/OperationCommitLedger');
 const { ROLES } = require('../config/permissions');
 const { summarizeCampaignsMembership } = require('./campaignService');
 const { resolveAuditLogsAuthority } = require('./auditService');
+const {
+  resolveDateBounds,
+  computeCallAnalytics,
+  getCampaignCallMetricsMap,
+} = require('./callAnalyticsService');
+const { LIVE_CALLING_ENABLED } = require('../utils/callingCompliance');
+const { maskMobileNumber } = require('../utils/campaignEligibility');
 
 function getRangeStartDate(range) {
-  const now = new Date();
-  if (range === 'today') {
-    const startOfDay = new Date(now);
-    startOfDay.setHours(0, 0, 0, 0);
-    return startOfDay;
-  }
-  if (range === '7d') {
-    return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-  }
-  if (range === '30d') {
-    return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-  }
-  return null;
+  return resolveDateBounds({ range }).startDate;
 }
 
 async function getTeamSummary() {
@@ -176,19 +172,104 @@ async function getLiveLeadMetrics(startDate) {
   };
 }
 
-function getUnavailableCallMetrics() {
+async function getLiveCallMetrics(startDate, range = '7d') {
+  const analytics = await computeCallAnalytics({
+    range: startDate ? range : 'all',
+    dateFrom: startDate,
+    includeBreakdowns: false,
+  });
+
+  const recentCallDocs = await CallSession.find(analytics.sessionMatch)
+    .select(
+      '_id campaignId leadId agentId maskedMobile status telephonyState outcome executionMode isSimulated durationSeconds followUpStatus requiresHumanHandover optOutDetected createdAt'
+    )
+    .sort({ createdAt: -1 })
+    .limit(10)
+    .lean();
+
+  let recentCalls = [];
+  if (recentCallDocs.length > 0) {
+    const campaignIds = [...new Set(recentCallDocs.map((c) => String(c.campaignId)).filter(Boolean))];
+    const leadIds = [...new Set(recentCallDocs.map((c) => String(c.leadId)).filter(Boolean))];
+    const agentIds = [...new Set(recentCallDocs.map((c) => String(c.agentId)).filter(Boolean))];
+
+    const [campaigns, leads, agents] = await Promise.all([
+      campaignIds.length > 0
+        ? Campaign.find({ _id: { $in: campaignIds } }).select('_id name').lean()
+        : Promise.resolve([]),
+      leadIds.length > 0
+        ? Lead.find({ _id: { $in: leadIds } }).select('_id studentName normalizedMobile').lean()
+        : Promise.resolve([]),
+      agentIds.length > 0
+        ? AiAgent.find({ _id: { $in: agentIds } }).select('_id name').lean()
+        : Promise.resolve([]),
+    ]);
+
+    const campaignMap = new Map(campaigns.map((d) => [String(d._id), d]));
+    const leadMap = new Map(leads.map((d) => [String(d._id), d]));
+    const agentMap = new Map(agents.map((d) => [String(d._id), d]));
+
+    recentCalls = recentCallDocs.map((doc) => {
+      const leadDoc = leadMap.get(String(doc.leadId));
+      const maskedMobile =
+        doc.maskedMobile && doc.maskedMobile !== '—'
+          ? doc.maskedMobile
+          : maskMobileNumber(leadDoc?.normalizedMobile || '');
+
+      return {
+        _id: doc._id,
+        campaignId: doc.campaignId,
+        campaignName: campaignMap.get(String(doc.campaignId))?.name || '—',
+        leadId: doc.leadId,
+        studentName: leadDoc?.studentName || '—',
+        maskedMobile,
+        agentId: doc.agentId,
+        agentName: agentMap.get(String(doc.agentId))?.name || '—',
+        status: doc.status,
+        telephonyState: doc.telephonyState || 'not_applicable',
+        outcome: doc.outcome || 'pending',
+        executionMode: doc.executionMode,
+        isSimulated: doc.isSimulated !== false,
+        durationSeconds: doc.durationSeconds ?? null,
+        followUpStatus: doc.followUpStatus || 'pending',
+        requiresHumanHandover: Boolean(doc.requiresHumanHandover),
+        optOutDetected: Boolean(doc.optOutDetected),
+        createdAt: doc.createdAt,
+      };
+    });
+  }
+
   return {
-    totalCalls: { available: false, value: null, requiredModule: 'Calling & Telephony' },
-    connectedCalls: { available: false, value: null, requiredModule: 'Calling & Telephony' },
-    interestedStudents: { available: false, value: null, requiredModule: 'AI Conversation & Calls' },
-    pendingFollowUps: { available: false, value: null, requiredModule: 'Call History & Follow-ups' },
-    analytics: {
-      available: false,
+    totalCalls: {
+      available: true,
+      value: analytics.summary.totalCalls,
       requiredModule: 'Calling & Telephony',
-      callsByDay: [],
-      connectionBreakdown: null,
-      outcomes: [],
-      avgDurationSec: null,
+    },
+    connectedCalls: {
+      available: true,
+      value: analytics.summary.connectedCalls,
+      requiredModule: 'Calling & Telephony',
+    },
+    interestedStudents: {
+      available: true,
+      value: analytics.summary.interestedStudents,
+      requiredModule: 'AI Conversation & Calls',
+    },
+    pendingFollowUps: {
+      available: true,
+      value: analytics.summary.pendingFollowUps,
+      requiredModule: 'Call History & Follow-ups',
+    },
+    recentCalls,
+    analytics: {
+      available: true,
+      isSimulatedOnly: !LIVE_CALLING_ENABLED,
+      requiredModule: 'Calling & Telephony',
+      callsByDay: analytics.callsByDay,
+      connectionBreakdown: analytics.connectionBreakdown,
+      outcomes: analytics.outcomeBreakdown.buckets,
+      avgDurationSec: analytics.summary.avgDurationSec,
+      durationSampleCount: analytics.summary.durationSampleCount,
     },
   };
 }
@@ -229,13 +310,21 @@ async function getLiveCampaignOverview(startDate) {
     }
   }
 
-  const membershipMap = await summarizeCampaignsMembership(recentCampaigns.map((c) => c._id));
+  const recentCampaignIds = recentCampaigns.map((c) => c._id);
+  const [membershipMap, callMetricsMap] = await Promise.all([
+    summarizeCampaignsMembership(recentCampaignIds),
+    getCampaignCallMetricsMap(recentCampaignIds),
+  ]);
 
   const items = recentCampaigns.map((campaign) => {
     const counts = membershipMap.get(String(campaign._id)) || {
       totalSelectedLeads: 0,
       eligibleLeads: 0,
       excludedLeads: 0,
+    };
+    const callStats = callMetricsMap.get(String(campaign._id)) || {
+      completedCalls: 0,
+      remainingCalls: 0,
     };
     return {
       _id: campaign._id,
@@ -250,9 +339,10 @@ async function getLiveCampaignOverview(startDate) {
       totalLeads: counts.totalSelectedLeads,
       eligibleLeads: counts.eligibleLeads,
       excludedLeads: counts.excludedLeads,
-      completedCalls: null,
-      remainingCalls: null,
-      callStatsAvailable: false,
+      completedCalls: callStats.completedCalls,
+      remainingCalls: callStats.remainingCalls,
+      callStatsAvailable: true,
+      isSimulatedOnly: !LIVE_CALLING_ENABLED,
     };
   });
 
@@ -347,25 +437,26 @@ async function getLiveAiAgentOverview(startDate) {
 async function getDashboardOverview({ range = '7d' } = {}) {
   const startDate = getRangeStartDate(range);
 
-  const [teamSummary, securitySummary, leadMetrics, campaignData, aiAgentData] = await Promise.all([
-    getTeamSummary(),
-    getSecuritySummary(startDate),
-    getLiveLeadMetrics(startDate),
-    getLiveCampaignOverview(startDate),
-    getLiveAiAgentOverview(startDate),
-  ]);
-
-  const callMetrics = getUnavailableCallMetrics();
+  const [teamSummary, securitySummary, leadMetrics, campaignData, aiAgentData, callMetrics] =
+    await Promise.all([
+      getTeamSummary(),
+      getSecuritySummary(startDate),
+      getLiveLeadMetrics(startDate),
+      getLiveCampaignOverview(startDate),
+      getLiveAiAgentOverview(startDate),
+      getLiveCallMetrics(startDate, range),
+    ]);
 
   return {
     generatedAt: new Date().toISOString(),
     range,
+    isSimulatedOnly: !LIVE_CALLING_ENABLED,
     moduleAvailability: {
       auth: true,
       leads: true,
       campaigns: true,
       aiAgents: true,
-      calls: false,
+      calls: true,
     },
     kpis: {
       totalLeads: leadMetrics.totalLeads,
@@ -381,7 +472,7 @@ async function getDashboardOverview({ range = '7d' } = {}) {
     aiAgentOverview: aiAgentData.overview,
     recentActivities: {
       securityEvents: securitySummary.recentEvents,
-      calls: [],
+      calls: callMetrics.recentCalls,
       leads: leadMetrics.recentLeads,
       campaigns: campaignData.recentEvents,
       aiAgents: aiAgentData.recentEvents,

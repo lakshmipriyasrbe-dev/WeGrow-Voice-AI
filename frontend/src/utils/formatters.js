@@ -283,3 +283,113 @@ export function createIdempotencyKey(prefix = 'wg') {
   }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
+
+export const CALL_SESSION_STATUS_OPTIONS = [
+  { value: 'prepared', label: 'Prepared / Active', variant: 'info' },
+  { value: 'blocked', label: 'Blocked', variant: 'warning' },
+  { value: 'interrupted', label: 'Interrupted', variant: 'warning' },
+  { value: 'completed', label: 'Completed', variant: 'success' },
+  { value: 'cancelled', label: 'Cancelled', variant: 'danger' },
+  { value: 'failed', label: 'Failed', variant: 'danger' },
+];
+
+export const CALL_TELEPHONY_STATE_OPTIONS = [
+  { value: 'not_applicable', label: 'Not Applicable', variant: 'neutral' },
+  { value: 'initiating', label: 'Initiating', variant: 'info' },
+  { value: 'initiated', label: 'Initiated', variant: 'info' },
+  { value: 'ringing', label: 'Ringing', variant: 'info' },
+  { value: 'answered', label: 'Answered', variant: 'success' },
+  { value: 'in_progress', label: 'In Progress', variant: 'success' },
+  { value: 'handover', label: 'Human Handover', variant: 'warning' },
+  { value: 'opted_out', label: 'Opted Out', variant: 'danger' },
+  { value: 'completed', label: 'Completed', variant: 'success' },
+  { value: 'busy', label: 'Busy', variant: 'warning' },
+  { value: 'no_answer', label: 'No Answer', variant: 'warning' },
+  { value: 'rejected', label: 'Rejected', variant: 'danger' },
+  { value: 'failed', label: 'Failed', variant: 'danger' },
+  { value: 'cancelled', label: 'Cancelled', variant: 'danger' },
+  { value: 'interrupted', label: 'Interrupted', variant: 'warning' },
+];
+
+export const CALL_FOLLOW_UP_STATUS_OPTIONS = [
+  { value: 'pending', label: 'Pending', variant: 'warning' },
+  { value: 'scheduled', label: 'Scheduled', variant: 'info' },
+  { value: 'completed', label: 'Completed', variant: 'success' },
+  { value: 'not_required', label: 'Not Required', variant: 'neutral' },
+];
+
+export const CALL_OUTCOME_OPTIONS = [
+  { value: 'pending', label: 'Pending' },
+  { value: 'prepared_dry_run', label: 'Prepared (Dry Run)' },
+  { value: 'blocked_compliance', label: 'Blocked (Compliance)' },
+  { value: 'interrupted', label: 'Interrupted' },
+  { value: 'cancelled', label: 'Cancelled' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'simulated_completed', label: 'Simulated Completed' },
+  { value: 'simulated_failed', label: 'Simulated Failed' },
+];
+
+export function getCallSessionStatusMeta(status) {
+  return (
+    CALL_SESSION_STATUS_OPTIONS.find((item) => item.value === status) || {
+      value: status,
+      label: status || 'Unknown',
+      variant: 'neutral',
+    }
+  );
+}
+
+export function getTelephonyStateMeta(state) {
+  return (
+    CALL_TELEPHONY_STATE_OPTIONS.find((item) => item.value === state) || {
+      value: state,
+      label: state || 'Unknown',
+      variant: 'neutral',
+    }
+  );
+}
+
+export function getFollowUpStatusMeta(status) {
+  return (
+    CALL_FOLLOW_UP_STATUS_OPTIONS.find((item) => item.value === status) || {
+      value: status,
+      label: status || 'Pending',
+      variant: 'neutral',
+    }
+  );
+}
+
+export function getCallOutcomeLabel(outcome) {
+  return CALL_OUTCOME_OPTIONS.find((item) => item.value === outcome)?.label || outcome || '—';
+}
+
+export function formatDurationSeconds(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds)) || Number(seconds) < 0) {
+    return '—';
+  }
+  const totalSeconds = Math.round(Number(seconds));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}m ${secs}s`;
+}
+
+export function getCallAttemptStatusMeta(status) {
+  const map = {
+    prepared: { label: 'Prepared', variant: 'info' },
+    ringing: { label: 'Ringing', variant: 'info' },
+    answered: { label: 'Answered', variant: 'success' },
+    busy: { label: 'Busy', variant: 'warning' },
+    no_answer: { label: 'No Answer', variant: 'warning' },
+    rejected: { label: 'Rejected', variant: 'danger' },
+    completed: { label: 'Completed', variant: 'success' },
+    simulated_completed: { label: 'Simulated Completed', variant: 'success' },
+    failed: { label: 'Failed', variant: 'danger' },
+    cancelled: { label: 'Cancelled', variant: 'danger' },
+    interrupted: { label: 'Interrupted', variant: 'warning' },
+    blocked: { label: 'Blocked', variant: 'warning' },
+  };
+  return map[status] || { label: status || 'Unknown', variant: 'neutral' };
+}

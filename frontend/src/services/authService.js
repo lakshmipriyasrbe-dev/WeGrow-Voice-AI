@@ -16,13 +16,18 @@ export async function login({ email, password }) {
 export async function logout() {
   try {
     await api.post('/auth/logout');
-  } finally {
-    clearCsrfToken();
-    try {
-      await fetchCsrfToken();
-    } catch {
-      // Ignore network errors while resetting pre-login CSRF token after logout
+  } catch (err) {
+    if (err?.response?.status === 401 || err?.response?.status === 403) {
+      clearCsrfToken();
     }
+    throw err;
+  }
+
+  clearCsrfToken();
+  try {
+    await fetchCsrfToken();
+  } catch {
+    // Ignore network errors while resetting pre-login CSRF token after logout
   }
 }
 

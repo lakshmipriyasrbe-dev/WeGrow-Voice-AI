@@ -5,7 +5,7 @@ const { maskMobileNumber } = require('./campaignEligibility');
 const SENSITIVE_LOG_KEY_PATTERN =
   /^(rawmobile|normalizedmobile|mobile|mobilenumber|phone|phonenumber|studentname|notes|consentevidencecontent|password|passwordhash|token|secret|leasetoken|ownertoken)$/i;
 
-const INDIAN_MOBILE_PATTERN = /(?:\+?91[\s-]?)?[6-9]\d{9}\b/g;
+const INDIAN_MOBILE_PATTERN = /(?:\+?91[\s-]?)?[6-9](?:[\s-]?\d){9}\b/g;
 const TEN_PLUS_DIGITS_PATTERN = /\b\d{10,13}\b/g;
 const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 

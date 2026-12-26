@@ -1,5 +1,15 @@
 import { Link } from 'react-router-dom';
-import { BookOpen, Bot, Contact, FileText, KeyRound, Megaphone, ShieldCheck, Users } from 'lucide-react';
+import {
+  BookOpen,
+  Bot,
+  Contact,
+  FileText,
+  KeyRound,
+  Megaphone,
+  PhoneCall,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import StatusBadge from '../components/StatusBadge';
 import { formatDateTime, formatRoleLabel } from '../utils/formatters';
@@ -10,6 +20,7 @@ export default function WorkspaceHomePage() {
   const permissions = new Set(user?.permissions || []);
   const canReadLeads = permissions.has('leads:read');
   const canReadCampaigns = permissions.has('campaigns:read');
+  const canReadCalls = permissions.has('calls:read');
   const canReadAgents = permissions.has('agents:read');
   const canReadKnowledge = permissions.has('knowledge:read');
 
@@ -118,6 +129,27 @@ export default function WorkspaceHomePage() {
               </div>
             </div>
           </Link>
+
+          {canReadCalls && (
+            <Link
+              to="/calls"
+              className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+            >
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                  <PhoneCall className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                    Call History
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Review simulated call records, outcomes, and follow-up statuses.
+                  </p>
+                </div>
+              </div>
+            </Link>
+          )}
         </section>
       ) : (
         <div className="space-y-4">
@@ -157,6 +189,26 @@ export default function WorkspaceHomePage() {
                     </h3>
                     <p className="text-xs text-slate-500">
                       View campaigns assigned to your Staff account and lead readiness.
+                    </p>
+                  </div>
+                </div>
+              </Link>
+            )}
+            {canReadCalls && (
+              <Link
+                to="/calls"
+                className="group rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300 hover:bg-indigo-50/30"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                    <PhoneCall className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
+                      Call History
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Inspect call outcomes and follow-ups for assigned campaigns.
                     </p>
                   </div>
                 </div>
